@@ -55,9 +55,36 @@ Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor.
 - Platforms: Linux and Windows. Helper scripts exist in both bash and PowerShell, and `install.sh` / `install.ps1` detect the installed tools and install into each one.
 - Testing: automated tests for the helper scripts, plus a small fixture project for manual end-to-end runs per tool.
 
-## Open questions
+## Starting a run
 
-- A target repo already has an older Spec Kit than the pinned version: use as is, offer an upgrade, or refuse?
-- Lock in `state.json` against two sessions resuming the same run?
-- Store the user's answers (PR platform etc.) in `state.json` so a resumed run never asks again?
-- Research first: how Codex, Copilot, Gemini CLI and Cursor currently handle skills and subagents.
+- Uncommitted changes in the working tree: list them and ask whether to stash, carry them onto the feature branch, or abort.
+- The feature branch starts from the freshly fetched remote default branch, and the PR targets that branch.
+- Target repo has an older Spec Kit than the pinned version: offer an upgrade. If declined, continue with the old version and warn that commands may differ.
+- Too big for one run: the spec agent proposes a split. At the spec gate the user chooses to split (each part becomes its own run, done one after another) or keep it as one.
+
+## Gates
+
+- A gate shows a short summary (key decisions, open risks, what changed since the last round) plus the path to the full file.
+- Feedback instead of approval: a fresh agent revises the document with that feedback and the gate is shown again, until approved or stopped. Each round is stored in the state file.
+
+## Resume and concurrency
+
+- Every answer is stored in `state.json`: PR platform, clarify answers, checklist choices, gate approvals and feedback. A resumed run shows a short recap instead of asking again.
+- Soft lock: `state.json` records the active session/machine and its last update. A second session warns and only continues after the user confirms takeover. Stale locks are reported and easy to override.
+
+## PR and permissions
+
+- Ready (non-draft) PR. Body taken from the final report: summary, link to `specs/<feature>/`, deviations from the plan, how to test.
+- The orchestrator doesn't change permission modes. Agents inherit whatever the session allows.
+
+## Research spike (before the settings file and adapters)
+
+Per tool (Claude Code, Copilot, Codex, Gemini CLI, Cursor), written up as `RESEARCH.md`:
+
+- where user-level skills, agents and commands live, on Linux and on Windows
+- whether it can start subagents, and how
+- how it runs Spec Kit commands
+- headless/non-interactive modes
+- permission and approval model
+
+Plus Spec Kit itself: what `specify init --force` overwrites (in particular the constitution) and how to detect the installed version.
