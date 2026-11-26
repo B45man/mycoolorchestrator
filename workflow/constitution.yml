@@ -1,0 +1,25 @@
+schema_version: "1.0"
+workflow:
+  id: "orchestrate-constitution"
+  name: "Create the project constitution"
+  version: "0.1.0"
+  author: "mycoolorchestrator"
+  description: "Runs speckit.constitution in a fresh agent, from the user's guidance or from a scan of the repository"
+
+requires:
+  speckit_version: ">=1.4.5"
+
+inputs:
+  guidance:
+    type: string
+    default: ""
+  integration:
+    type: string
+    default: "auto"
+
+steps:
+  - id: constitution
+    command: speckit.constitution
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Non-interactive run: nobody can answer questions. Derive the principles from the existing repository (code style, tests, build setup, README, contributor docs) and from this guidance from the user, which wins where it conflicts:\n\n{{ inputs.guidance }}\n\nIf the guidance is empty, rely on the repository alone and keep the principles few and concrete."

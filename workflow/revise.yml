@@ -1,0 +1,28 @@
+schema_version: "1.0"
+workflow:
+  id: "orchestrate-revise"
+  name: "Revise a Spec Kit artifact"
+  version: "0.1.0"
+  author: "mycoolorchestrator"
+  description: "Revises one spec, plan or tasks file with the user's gate feedback, in a fresh agent"
+
+requires:
+  speckit_version: ">=1.4.5"
+
+inputs:
+  file:
+    type: string
+    required: true
+  feedback:
+    type: string
+    required: true
+  integration:
+    type: string
+    default: "auto"
+
+steps:
+  - id: revise
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    timeout: 1800
+    prompt: "The user reviewed {{ inputs.file }} and did not approve it yet. Revise that file to address their feedback below. Keep its existing Spec Kit structure and template sections. If the change affects other files in the same folder (spec.md, plan.md, data-model.md, contracts/, tasks.md, checklists/), update them so they stay consistent. Do not touch code, do not commit. At the end, list in two or three lines what you changed.\n\nFeedback:\n{{ inputs.feedback }}"

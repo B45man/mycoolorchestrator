@@ -2,23 +2,32 @@
 
 `/orchestrate <short feature description>` takes one feature request through GitHub Spec Kit. Each step runs in its own agent, and every step passes on what the next one needs. The orchestrator is installed per machine and works in any project and with any supported AI coding tool.
 
+## Architecture (decided 2026-11-26, after the research spike)
+
+The original design assumed the orchestrator would start subagents itself and keep its own state file. During the spike it turned out that Spec Kit 1.4 ships a workflow engine: YAML steps, gates, loops, persisted and resumable runs, and headless dispatch to each tool's CLI. The design was rebuilt on top of it:
+
+- **`workflow/orchestrate.yml`** is the orchestration: every agent step is a fresh headless agent (`claude -p`, `codex exec`, ...).
+- **`skill/SKILL.md`** is the tool-independent conversation layer: preparation, gates, gate feedback, failures, status, push and PR.
+- **`workflow/orchestrate_helper.py`** does the deterministic work: feature branch, commits, checklist sign-off, phase tracking, verify commands, locks.
+- **`tools.json`** holds the per-tool data: Spec Kit integration key, skills folder, headless permission flags.
+
+What changed compared to the decisions below, and why:
+
+- **No own `state.json` or handoff files.** The run state is Spec Kit's `.specify/workflows/runs/<id>/state.json`, which also stores every answer as a run input. Handoff between steps goes through the Spec Kit files themselves plus `specs/<feature>/orchestrator/` (questions, verify log, analysis, report).
+- **Helpers are one Python script instead of a bash and a PowerShell copy.** Workflow shell steps run through `/bin/sh` on Linux and `cmd.exe` on Windows, so the workflow calls the helper through `uv run python` (uv is already required by Spec Kit). The installers `install.sh` / `install.ps1` are thin wrappers around `install.py` for the same reason.
+- **Permissions are not inherited from the session.** Headless agents can't ask, so `tools.json` sets a permission mode per tool.
+- **Gate feedback leaves the run paused.** A gate verdict input stays set inside loops, so feedback rounds can't loop inside the workflow. A separate `revise.yml` run applies feedback while the main run waits at its gate.
+- **Review is `/speckit.converge`.** It checks the implementation against spec, plan and tasks (plus the constitution and checklists through its arguments) and appends gaps as tasks, which are implemented in at most 2 rounds.
+- **Branches come from the helper.** Core Spec Kit no longer creates git branches, so the helper creates one named after the feature folder.
+
 ## Supported tools
 
-Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor.
-
-- The orchestrator logic is written once, as tool-independent instructions.
-- Per-tool differences are data in one settings file:
-  - how to start a subagent (or `none`)
-  - where skills and agent definitions are installed
-  - how that tool runs a Spec Kit command
-  - the `--ai` value for `specify init`
-- The install script records which tool each installed copy belongs to.
-- Tools without subagents run the steps in-session, one after another. Each step starts from the state and handoff files only.
+Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor. Only Claude Code has been tested end to end so far; the others are configured from their documentation.
 
 ## Flow
 
 1. **Setup**
-   - If Spec Kit is missing: ask, then run `specify init --here --ai <tool>` with the pinned Spec Kit version.
+   - If Spec Kit is missing: ask, then run `specify init --here --integration <key>` with the pinned Spec Kit version.
    - Ask which platform the PR goes to and check that its CLI (`gh`, `az`, `tea`, `glab`) is installed and logged in. Stop until it works.
    - If there is no constitution: say so and ask whether the user has input (e.g. documentation links), or an agent should scan the repo and draft one.
 2. **Spec**: `/speckit.specify`, then `/speckit.clarify` (the orchestrator relays the questions to the user). An agent proposes checklist domains for `/speckit.checklist`, which the user confirms. **Gate:** spec approval, then commit.

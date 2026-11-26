@@ -1,0 +1,76 @@
+{
+  "speckit_version": "1.4.5",
+  "tools": {
+    "claude": {
+      "name": "Claude Code",
+      "executable": "claude",
+      "integration": "claude",
+      "skills_dir": {
+        "linux": "~/.claude/skills",
+        "windows": "~/.claude/skills"
+      },
+      "invoke": "/orchestrate",
+      "headless_env": {
+        "SPECKIT_INTEGRATION_CLAUDE_EXTRA_ARGS": "--permission-mode auto"
+      },
+      "background_shell": "Use the Bash tool with run_in_background for specify workflow run and resume; you are notified when it exits.",
+      "verified": true
+    },
+    "codex": {
+      "name": "OpenAI Codex",
+      "executable": "codex",
+      "integration": "codex",
+      "skills_dir": {
+        "linux": "~/.agents/skills",
+        "windows": "~/.agents/skills"
+      },
+      "invoke": "$orchestrate",
+      "headless_env": {
+        "SPECKIT_INTEGRATION_CODEX_EXTRA_ARGS": "-s workspace-write"
+      },
+      "background_shell": "",
+      "verified": false
+    },
+    "copilot": {
+      "name": "GitHub Copilot CLI",
+      "executable": "copilot",
+      "integration": "copilot",
+      "skills_dir": {
+        "linux": "~/.copilot/skills",
+        "windows": "~/.copilot/skills"
+      },
+      "invoke": "/orchestrate",
+      "headless_env": {},
+      "background_shell": "",
+      "verified": false
+    },
+    "gemini": {
+      "name": "Gemini CLI",
+      "executable": "gemini",
+      "integration": "gemini",
+      "skills_dir": {
+        "linux": "~/.gemini/skills",
+        "windows": "~/.gemini/skills"
+      },
+      "invoke": "/orchestrate",
+      "headless_env": {
+        "SPECKIT_INTEGRATION_GEMINI_EXTRA_ARGS": "--approval-mode auto_edit"
+      },
+      "background_shell": "",
+      "verified": false
+    },
+    "cursor": {
+      "name": "Cursor CLI",
+      "executable": "cursor-agent",
+      "integration": "cursor-agent",
+      "skills_dir": {
+        "linux": "~/.cursor/skills",
+        "windows": "~/.cursor/skills"
+      },
+      "invoke": "/orchestrate",
+      "headless_env": {},
+      "background_shell": "",
+      "verified": false
+    }
+  }
+}

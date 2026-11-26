@@ -1,0 +1,316 @@
+schema_version: "1.0"
+workflow:
+  id: "orchestrate"
+  name: "Orchestrated SDD cycle"
+  version: "0.1.0"
+  author: "mycoolorchestrator"
+  description: "specify, clarify, checklist, plan, tasks, analyze, per-phase implement with build/test checks, converge, report; gates after spec, plan and tasks; commits per gate and per phase"
+
+requires:
+  speckit_version: ">=1.4.5"
+
+inputs:
+  spec:
+    type: string
+    required: true
+    prompt: "Describe the feature"
+  integration:
+    type: string
+    default: "auto"
+  pr_platform:
+    type: string
+    default: ""
+  base_branch:
+    type: string
+    default: ""
+  clarify_answers:
+    type: string
+    default: ""
+  checklist_focus:
+    type: string
+    default: ""
+  questions_verdict:
+    type: string
+    enum: ["", approve, reject]
+    default: ""
+  spec_verdict:
+    type: string
+    enum: ["", approve, reject]
+    default: ""
+  plan_verdict:
+    type: string
+    enum: ["", approve, reject]
+    default: ""
+  tasks_verdict:
+    type: string
+    enum: ["", approve, reject]
+    default: ""
+
+steps:
+  - id: specify
+    command: speckit.specify
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "{{ inputs.spec }}\n\nIf this request really contains several independent features, put a section named 'Proposed split' at the top of spec.md listing them, and specify only the first one."
+
+  - id: feature
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "feature"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: clarify-questions
+    command: speckit.clarify
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Non-interactive run: nobody can answer you during this run. Do not modify spec.md. Write at most 5 clarification questions, numbered, each with your recommended answer, to {{ steps.feature.output.data.dir }}/orchestrator/clarify-questions.md. If nothing important is ambiguous, write only the word NONE to that file."
+
+  - id: checklist-proposal
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    timeout: 600
+    prompt: "Read {{ steps.feature.output.data.dir }}/spec.md. Propose 2 to 4 requirement-quality checklist focus areas (for example security, UX, API, data, performance) that matter for this feature, one per line with a short reason. Write them to {{ steps.feature.output.data.dir }}/orchestrator/checklist-proposal.md and change no other file."
+
+  - id: review-questions
+    type: gate
+    message: "Answer the clarification questions and confirm the checklist focus areas."
+    options: [approve, reject]
+    on_reject: retry
+    verdict_input: questions_verdict
+
+  - id: clarify-apply
+    type: if
+    condition: "{{ inputs.clarify_answers != '' }}"
+    then:
+      - id: clarify-encode
+        command: speckit.clarify
+        integration: "{{ inputs.integration }}"
+        input:
+          args: "Non-interactive run: do not ask any questions. The questions are in {{ steps.feature.output.data.dir }}/orchestrator/clarify-questions.md and the user's answers follow. Encode them into spec.md as /speckit.clarify normally does.\n\n{{ inputs.clarify_answers }}"
+
+  - id: checklist
+    type: if
+    condition: "{{ inputs.checklist_focus != '' }}"
+    then:
+      - id: checklist-generate
+        command: speckit.checklist
+        integration: "{{ inputs.integration }}"
+        input:
+          args: "Generate one checklist per focus area: {{ inputs.checklist_focus }}. Do not mark any item."
+
+  - id: review-spec
+    type: gate
+    message: "Approve the spec and its checklists (approval signs off every checklist item)."
+    options: [approve, reject]
+    on_reject: retry
+    verdict_input: spec_verdict
+
+  - id: signoff
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "signoff-checklists"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: commit-spec
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "commit"
+      ORCH_MESSAGE: "Add spec for {{ steps.feature.output.data.branch }}"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: plan
+    command: speckit.plan
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Also add a section 'Verification commands' to plan.md containing one fenced code block with the info string verify, listing the exact commands, one per line, that build, lint and test this project from the repository root. They must exit non-zero on failure and must not need interaction."
+
+  - id: review-plan
+    type: gate
+    message: "Approve the plan, including its verification commands."
+    options: [approve, reject]
+    on_reject: retry
+    verdict_input: plan_verdict
+
+  - id: commit-plan
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "commit"
+      ORCH_MESSAGE: "Add plan for {{ steps.feature.output.data.branch }}"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: tasks
+    command: speckit.tasks
+    integration: "{{ inputs.integration }}"
+
+  - id: analyze
+    command: speckit.analyze
+    integration: "{{ inputs.integration }}"
+    input:
+      args: "Non-interactive run: do not wait for approval and do not edit spec, plan or tasks. Write the full report to {{ steps.feature.output.data.dir }}/orchestrator/analyze.md."
+
+  - id: review-tasks
+    type: gate
+    message: "Approve the tasks and the analysis report."
+    options: [approve, reject]
+    on_reject: retry
+    verdict_input: tasks_verdict
+
+  - id: commit-tasks
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "commit"
+      ORCH_MESSAGE: "Add tasks for {{ steps.feature.output.data.branch }}"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: phases
+    type: do-while
+    condition: "{{ steps.next-phase.output.data.phase != '' }}"
+    max_iterations: 40
+    steps:
+      - id: next-phase
+        type: shell
+        strict: true
+        output_format: json
+        env:
+          ORCH_ACTION: "next-phase"
+        run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+      - id: phase
+        type: if
+        condition: "{{ steps.next-phase.output.data.phase != '' }}"
+        then:
+          - id: implement
+            command: speckit.implement
+            integration: "{{ inputs.integration }}"
+            input:
+              args: "Implement only the tasks under '{{ steps.next-phase.output.data.phase }}' in tasks.md, then stop. Mark each finished task [X] in tasks.md. The checklists are signed off. Do not commit or push."
+
+          - id: phase-checks
+            type: do-while
+            condition: "{{ not steps.verify.output.data.ok }}"
+            max_iterations: 3
+            steps:
+              - id: fix
+                type: if
+                condition: "{{ steps.verify.output.data.ok == false }}"
+                then:
+                  - id: fix-build
+                    type: prompt
+                    integration: "{{ inputs.integration }}"
+                    timeout: 1800
+                    prompt: "The verification commands from {{ steps.feature.output.data.dir }}/plan.md fail after implementing '{{ steps.next-phase.output.data.phase }}'. The output is in {{ steps.verify.output.data.log }}. Fix the code so they pass, staying within the spec and plan. Do not weaken or delete tests to make them pass. Do not commit."
+              - id: verify
+                type: shell
+                strict: true
+                output_format: json
+                timeout: 1800
+                env:
+                  ORCH_ACTION: "verify"
+                run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+          - id: require-green
+            type: shell
+            strict: true
+            output_format: json
+            timeout: 1800
+            env:
+              ORCH_ACTION: "verify"
+              ORCH_FAIL: "1"
+            run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+          - id: commit-phase
+            type: shell
+            strict: true
+            output_format: json
+            env:
+              ORCH_ACTION: "commit"
+              ORCH_MESSAGE: "Implement {{ steps.next-phase.output.data.phase }}"
+            run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: review
+    type: do-while
+    condition: "{{ steps.open-after-review.output.data.count > 0 }}"
+    max_iterations: 2
+    steps:
+      - id: converge
+        command: speckit.converge
+        integration: "{{ inputs.integration }}"
+        input:
+          args: "Also check the implementation against .specify/memory/constitution.md and the checklists in {{ steps.feature.output.data.dir }}/checklists/. Append every gap as a task, as converge normally does."
+
+      - id: open-after-review
+        type: shell
+        strict: true
+        output_format: json
+        env:
+          ORCH_ACTION: "open-tasks"
+        run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+      - id: review-fixes
+        type: if
+        condition: "{{ steps.open-after-review.output.data.count > 0 }}"
+        then:
+          - id: implement-review
+            command: speckit.implement
+            integration: "{{ inputs.integration }}"
+            input:
+              args: "Implement only the unchecked tasks in tasks.md (the ones converge appended), then stop. Mark each finished task [X]. The checklists are signed off. Do not commit or push."
+          - id: review-checks
+            type: shell
+            strict: true
+            output_format: json
+            timeout: 1800
+            env:
+              ORCH_ACTION: "verify"
+              ORCH_FAIL: "1"
+            run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+          - id: commit-review
+            type: shell
+            strict: true
+            output_format: json
+            env:
+              ORCH_ACTION: "commit"
+              ORCH_MESSAGE: "Address review findings for {{ steps.feature.output.data.branch }}"
+            run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: final-converge
+    type: if
+    condition: "{{ steps.open-after-review.output.data.count > 0 }}"
+    then:
+      - id: last-converge
+        command: speckit.converge
+        integration: "{{ inputs.integration }}"
+
+  - id: require-done
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "open-tasks"
+      ORCH_FAIL: "1"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
+
+  - id: report
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    timeout: 900
+    prompt: "Write the final report for this feature to {{ steps.feature.output.data.dir }}/orchestrator/report.md. Base it on spec.md, plan.md, tasks.md and git log of the current branch. Sections: Summary (what was built, 3 to 6 bullets), Deviations from the plan, Open issues, How to test manually. Do not mention AI or any assistant. Change no other file."
+
+  - id: commit-report
+    type: shell
+    strict: true
+    output_format: json
+    env:
+      ORCH_ACTION: "commit"
+      ORCH_MESSAGE: "Add implementation report for {{ steps.feature.output.data.branch }}"
+    run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
