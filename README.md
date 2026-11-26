@@ -48,6 +48,11 @@ Headless agents can't ask for permission. Per tool, `tools.json` sets the variab
 
 Change them there if you want something stricter or looser.
 
+## Good to know
+
+- The workflow commits with `git add -A`, so everything that isn't ignored ends up in the commits. Make sure the target repo's `.gitignore` covers build output before the first run.
+- Only Claude Code has been run end to end. For the other tools, check the permission flags in `tools.json` on the first run.
+
 ## Development
 
 ```bash

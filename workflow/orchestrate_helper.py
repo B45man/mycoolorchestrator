@@ -13,6 +13,7 @@ TASK_LINE = re.compile(r"^\s*-\s+\[( |x|X)\]\s+(.*)$")
 VERIFY_BLOCK = re.compile(r"```verify\s*\n(.*?)```", re.DOTALL)
 PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9_]+\]")
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+PRIORITY = re.compile(r"\s*\(Priority:[^)]*\)", re.IGNORECASE)
 
 
 class HelperError(Exception):
@@ -143,12 +144,19 @@ def tasks_file(root):
     return path
 
 
+def phase_title(phase):
+    title = PRIORITY.sub("", phase)
+    title = "".join(char for char in title if char.isascii() or char.isalnum())
+    return " ".join(title.split())
+
+
 def action_next_phase(root, env):
     phases = parse_tasks(tasks_file(root).read_text(encoding="utf-8"))
     for phase in phases:
         if phase["open"]:
-            return {"phase": phase["phase"] or "Unphased tasks", "remaining": len(phase["open"])}
-    return {"phase": "", "remaining": 0}
+            name = phase["phase"] or "Unphased tasks"
+            return {"phase": name, "title": phase_title(name), "remaining": len(phase["open"])}
+    return {"phase": "", "title": "", "remaining": 0}
 
 
 def action_open_tasks(root, env):

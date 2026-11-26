@@ -124,11 +124,20 @@ class TaskTests(RepoTestCase):
         (self.feature / "tasks.md").write_text(self.TASKS, encoding="utf-8")
 
     def test_next_phase_is_first_with_open_tasks(self):
-        self.assertEqual(self.run_action("next-phase"), {"phase": "Phase 2: Foundational", "remaining": 1})
+        self.assertEqual(
+            self.run_action("next-phase"),
+            {"phase": "Phase 2: Foundational", "title": "Phase 2: Foundational", "remaining": 1},
+        )
 
     def test_no_phase_left(self):
         (self.feature / "tasks.md").write_text(self.TASKS.replace("[ ]", "[X]"), encoding="utf-8")
-        self.assertEqual(self.run_action("next-phase"), {"phase": "", "remaining": 0})
+        self.assertEqual(self.run_action("next-phase"), {"phase": "", "title": "", "remaining": 0})
+
+    def test_title_drops_priority_and_emoji(self):
+        text = self.TASKS.replace("- [ ] T002", "- [X] T002")
+        text = text.replace("Kelvin (Priority: P1)", "Kelvin (Priority: P1) \U0001F3AF MVP")
+        (self.feature / "tasks.md").write_text(text, encoding="utf-8")
+        self.assertEqual(self.run_action("next-phase")["title"], "Phase 3: User Story 1 - Kelvin MVP")
 
     def test_convergence_section_counts_as_phase(self):
         text = self.TASKS.replace("[ ]", "[X]") + "\n## Convergence\n\n- [ ] T010 Gap\n"

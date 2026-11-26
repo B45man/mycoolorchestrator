@@ -234,7 +234,7 @@ steps:
             output_format: json
             env:
               ORCH_ACTION: "commit"
-              ORCH_MESSAGE: "Implement {{ steps.next-phase.output.data.phase }}"
+              ORCH_MESSAGE: "Implement {{ steps.next-phase.output.data.title }}"
             run: uv run --no-project --quiet python -c "import os,runpy;runpy.run_path(os.path.join(os.environ['SPECKIT_WORKFLOW_DIR'],'orchestrate_helper.py'),run_name='__main__')"
 
   - id: review
