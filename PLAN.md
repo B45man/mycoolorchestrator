@@ -7,28 +7,29 @@
 The original design assumed the orchestrator would start subagents itself and keep its own state file. During the spike it turned out that Spec Kit 1.4 ships a workflow engine: YAML steps, gates, loops, persisted and resumable runs, and headless dispatch to each tool's CLI. The design was rebuilt on top of it:
 
 - **`workflow/orchestrate.yml`** is the orchestration: every agent step is a fresh headless agent (`claude -p`, `codex exec`, ...).
-- **`skill/SKILL.md`** is the tool-independent conversation layer: preparation, gates, gate feedback, failures, status, push and PR.
-- **`workflow/orchestrate_helper.py`** does the deterministic work: feature branch, commits, checklist sign-off, phase tracking, verify commands, locks.
-- **`tools.json`** holds the per-tool data: Spec Kit integration key, skills folder, headless permission flags.
+- **`orchestrate.py`** is the orchestrator (decided 2026-11-27): a script that does preparation, gates, gate feedback, failures, status, push and PR, interactively in a terminal or as JSON for the skill. Gate summaries come from headless brief steps in the workflow, so the orchestrator needs no LLM.
+- **`skill/SKILL.md`** is a thin wrapper around `orchestrate --json` for talking to it through Claude Code or Copilot.
+- **`workflow/orchestrate_helper.py`** does the deterministic work: feature branch, commits, checklist sign-off, phase tracking, verify commands, busy check.
+- **`tools.json`** holds the per-tool data for Claude Code and Copilot: Spec Kit integration key, skills folder, headless permission flags.
 
 What changed compared to the decisions below, and why:
 
 - **No own `state.json` or handoff files.** The run state is Spec Kit's `.specify/workflows/runs/<id>/state.json`, which also stores every answer as a run input. Handoff between steps goes through the Spec Kit files themselves plus `specs/<feature>/orchestrator/` (questions, verify log, analysis, report).
-- **Helpers are one Python script instead of a bash and a PowerShell copy.** Workflow shell steps run through `/bin/sh` on Linux and `cmd.exe` on Windows, so the workflow calls the helper through `uv run python` (uv is already required by Spec Kit). The installers `install.sh` / `install.ps1` are thin wrappers around `install.py` for the same reason.
+- **Helpers are one Python script instead of a bash and a PowerShell copy.** Workflow shell steps run through `cmd.exe` on Windows, so the workflow calls the helper through `uv run python` (uv is already required by Spec Kit). `install.ps1` is a thin wrapper around `install.py` for the same reason.
 - **Permissions are not inherited from the session.** Headless agents can't ask, so `tools.json` sets a permission mode per tool.
 - **Gate feedback leaves the run paused.** A gate verdict input stays set inside loops, so feedback rounds can't loop inside the workflow. A separate `revise.yml` run applies feedback while the main run waits at its gate.
-- **Review is `/speckit.converge`.** It checks the implementation against spec, plan and tasks (plus the constitution and checklists through its arguments) and appends gaps as tasks, which are implemented in at most 2 rounds.
+- **Review is `/speckit.converge`.** It checks the implementation against spec, plan and tasks (plus the constitution and checklists through its arguments) and appends gaps as tasks, which are implemented and verified (with up to 2 fix attempts) in at most 2 rounds.
 - **Branches come from the helper.** Core Spec Kit no longer creates git branches, so the helper creates one named after the feature folder.
 
-## Supported tools
+## Scope (narrowed 2026-11-26)
 
-Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor. Only Claude Code has been tested end to end so far; the others are configured from their documentation.
+Windows only, PowerShell 7 (`pwsh`), Azure DevOps and GitHub as the only git hosts and PR platforms (detected from `origin`, so the user is never asked), and Claude Code plus GitHub Copilot CLI as the only tools. Linux support, `install.sh`, the PR platform question and Codex, Gemini CLI and Cursor were dropped. The helper stays a single Python script run through uv (Spec Kit needs uv anyway); the verify commands run in `pwsh`, and process handling uses Windows APIs (`tasklist`, `taskkill`, detached process flags).
 
 ## Flow
 
 1. **Setup**
    - If Spec Kit is missing: ask, then run `specify init --here --integration <key>` with the pinned Spec Kit version.
-   - Ask which platform the PR goes to and check that its CLI (`gh`, `az`, `tea`, `glab`) is installed and logged in. Stop until it works.
+   - Detect the platform from `origin` (Azure DevOps or GitHub, anything else stops) and check that its CLI (`az` with the `azure-devops` extension, or `gh`) is logged in. Stop until it works.
    - If there is no constitution: say so and ask whether the user has input (e.g. documentation links), or an agent should scan the repo and draft one.
 2. **Spec**: `/speckit.specify`, then `/speckit.clarify` (the orchestrator relays the questions to the user). An agent proposes checklist domains for `/speckit.checklist`, which the user confirms. **Gate:** spec approval, then commit.
 3. **Plan**: `/speckit.plan`. `plan.md` records the project's build, test and lint commands. **Gate:** plan approval, then commit.
@@ -61,7 +62,7 @@ Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor. Only Claude Code 
 
 - Models: every agent inherits the session model.
 - Spec Kit version: pinned in this repo and bumped on purpose after testing against the fixture.
-- Platforms: Linux and Windows. Helper scripts exist in both bash and PowerShell, and `install.sh` / `install.ps1` detect the installed tools and install into each one.
+- Platform: Windows with PowerShell 7 (see Scope). `install.ps1` detects Claude Code and Copilot and installs into each one.
 - Testing: automated tests for the helper scripts, plus a small fixture project for manual end-to-end runs per tool.
 
 ## Starting a run
@@ -69,22 +70,23 @@ Claude Code, GitHub Copilot, OpenAI Codex, Gemini CLI, Cursor. Only Claude Code 
 - Uncommitted changes in the working tree: list them and ask whether to stash, carry them onto the feature branch, or abort.
 - The feature branch starts from the freshly fetched remote default branch, and the PR targets that branch.
 - Target repo has an older Spec Kit than the pinned version: offer an upgrade. If declined, continue with the old version and warn that commands may differ.
-- Too big for one run: the spec agent proposes a split. At the spec gate the user chooses to split (each part becomes its own run, done one after another) or keep it as one.
+- Too big for one run: the spec agent proposes a split and specifies only the first part. The spec gate shows the split; approving continues with the first part, and the user starts the other parts as new runs afterwards. To keep it as one run, give that as feedback at the gate.
 
 ## Gates
 
 - A gate shows a short summary (key decisions, open risks, what changed since the last round) plus the path to the full file.
-- Feedback instead of approval: a fresh agent revises the document with that feedback and the gate is shown again, until approved or stopped. Each round is stored in the state file.
+- Feedback instead of approval: a fresh agent revises the document, and any spec file or the constitution the feedback touches, and the gate is shown again, until approved or stopped. The brief is rewritten with what changed, and the gate lists the changed files; gate feedback itself is not stored.
+- The questions gate also shows the spec's assumptions. The spec gate shows a constitution written for this run and every other file that lands in the spec commit. The plan brief starts with where the plan departs from the user's answers, and the plan gate warns when a verify command already fails on the current code. The tasks gate offers `resolve`, which has an agent fix every analysis finding.
 
 ## Resume and concurrency
 
-- Every answer is stored in `state.json`: PR platform, clarify answers, checklist choices, gate approvals and feedback. A resumed run shows a short recap instead of asking again.
-- Soft lock: `state.json` records the active session/machine and its last update. A second session warns and only continues after the user confirms takeover. Stale locks are reported and easy to override.
+- Clarify answers, checklist focus and gate approvals are stored as run inputs in Spec Kit's `state.json`, so a resumed run continues where it stopped and never asks them again.
+- Starting, resuming, revise and fix runs and the push are refused while a workflow process is really running in the checkout (run status `running` and its pid alive). Paused, failed and finished runs never block. A short launch lock around that check and the process start keeps two calls from both passing the check. Switching to another run's branch is refused while tracked files have uncommitted changes.
 
 ## PR and permissions
 
-- Ready (non-draft) PR. Body taken from the final report: summary, link to `specs/<feature>/`, deviations from the plan, how to test.
-- The orchestrator doesn't change permission modes. Agents inherit whatever the session allows.
+- Ready (non-draft) PR. Title from the report's first heading, body from the final report (summary, deviations from the plan, open issues, how to test). On Azure DevOps a report over 4000 characters is shortened and links to `specs/<feature>/`.
+- Headless agents can't ask for permission, so `tools.json` sets the permission flags per tool (see Architecture).
 
 ## Research spike (before the settings file and adapters)
 

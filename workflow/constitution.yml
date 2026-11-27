@@ -22,4 +22,4 @@ steps:
     command: speckit.constitution
     integration: "{{ inputs.integration }}"
     input:
-      args: "Non-interactive run: nobody can answer questions. Derive the principles from the existing repository (code style, tests, build setup, README, contributor docs) and from this guidance from the user, which wins where it conflicts:\n\n{{ inputs.guidance }}\n\nIf the guidance is empty, rely on the repository alone and keep the principles few and concrete."
+      args: "Non-interactive run: nobody can answer questions. Derive the principles from the existing repository (code style, tests, build setup, README, contributor docs) and from this guidance from the user, which wins where it conflicts:\n\n{{ inputs.guidance }}\n\nIf the guidance is empty, rely on the repository alone and keep the principles few and concrete. Do not add a Sync Impact Report comment. Do not commit. Your final message is a single line naming the file you wrote."

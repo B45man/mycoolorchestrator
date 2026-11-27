@@ -4,7 +4,7 @@ workflow:
   name: "Revise a Spec Kit artifact"
   version: "0.1.0"
   author: "mycoolorchestrator"
-  description: "Revises one spec, plan or tasks file with the user's gate feedback, in a fresh agent"
+  description: "Revises a spec, plan or tasks file and the files that depend on it with the user's gate feedback, in a fresh agent"
 
 requires:
   speckit_version: ">=1.4.5"
@@ -16,6 +16,9 @@ inputs:
   feedback:
     type: string
     required: true
+  brief:
+    type: string
+    default: ""
   integration:
     type: string
     default: "auto"
@@ -25,4 +28,4 @@ steps:
     type: prompt
     integration: "{{ inputs.integration }}"
     timeout: 1800
-    prompt: "The user reviewed {{ inputs.file }} and did not approve it yet. Revise that file to address their feedback below. Keep its existing Spec Kit structure and template sections. If the change affects other files in the same folder (spec.md, plan.md, data-model.md, contracts/, tasks.md, checklists/), update them so they stay consistent. Do not touch code, do not commit. At the end, list in two or three lines what you changed.\n\nFeedback:\n{{ inputs.feedback }}"
+    prompt: "The user reviewed {{ inputs.file }} and did not approve it yet. Address their feedback below. Start with that file, keeping its existing Spec Kit structure and template sections, but edit every file the feedback needs: the other files in the same folder (spec.md, plan.md, research.md, data-model.md, contracts/, tasks.md, checklists/) and .specify/memory/constitution.md, so they all stay consistent. Do not touch code, do not commit. If a brief file is given here ({{ inputs.brief }}), rewrite it for the revised document in the same structure, with a final section 'Changed in this round' listing what you changed in two or three bullets. At the end, list in two or three lines what you changed.\n\nFeedback:\n{{ inputs.feedback }}"

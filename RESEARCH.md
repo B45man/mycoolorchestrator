@@ -1,5 +1,7 @@
 # Research
 
+> Written before the scope was narrowed to Windows, PowerShell 7, Azure DevOps, Claude Code and Copilot (see PLAN.md). The sections on Codex, Gemini CLI, Cursor and Linux paths are kept for reference only.
+
 State of things on 2026-11-26. "Unverified" means the claim comes from third-party guides or a single source and has not been checked against official docs or a real run.
 
 ## Spec Kit (v1.4.5, released 2026-11-25)

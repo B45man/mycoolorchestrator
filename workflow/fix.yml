@@ -1,0 +1,28 @@
+schema_version: "1.0"
+workflow:
+  id: "orchestrate-fix"
+  name: "Fix a failed orchestrated phase"
+  version: "0.1.0"
+  author: "mycoolorchestrator"
+  description: "Fixes code after a failed phase, stalled phase or open tasks, with the user's instructions, in a fresh agent"
+
+requires:
+  speckit_version: ">=1.4.5"
+
+inputs:
+  instructions:
+    type: string
+    required: true
+  log:
+    type: string
+    default: ""
+  integration:
+    type: string
+    default: "auto"
+
+steps:
+  - id: fix
+    type: prompt
+    integration: "{{ inputs.integration }}"
+    timeout: 1800
+    prompt: "An orchestrated feature run stopped and the user wants it fixed. Read .specify/feature.json for the feature folder and stay within its spec.md, plan.md and tasks.md. Mark tasks you finish [X] in tasks.md; leave tasks marked [manual] alone. Do not weaken or delete tests to make them pass. Do not commit or push. Commands run in PowerShell 7 on Windows. Log of the failure (may be empty): {{ inputs.log }}\n\nThe user's instructions:\n{{ inputs.instructions }}\n\nAt the end, list in two or three lines what you changed."

@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -119,6 +120,15 @@ class WorkflowFlowTests(unittest.TestCase):
         self.assertNotIn("checklist-generate", self.agent_log())
         self.assertEqual(self.git_log(), ["init"])
 
+    def test_review_findings_get_fix_attempts(self):
+        text = self.workflow.read_text(encoding="utf-8")
+        text = re.sub(r"^( +)FAKE_STEP: implement-review$", r"\g<0>\n\1FAKE_BREAK_REVIEW: '1'", text, flags=re.M)
+        self.workflow.write_text(text, encoding="utf-8")
+        result = self.run_workflow(*[f"{name}=approve" for name in VERDICTS])
+        self.assertEqual(json.loads(result.stdout)["status"], "completed", result.stdout + result.stderr)
+        self.assertEqual(self.agent_log().count("review-fix-build"), 1)
+        self.assertIn("Address review findings for 001-kelvin", self.git_log())
+
     def test_persistent_build_failure_fails_the_run(self):
         text = self.workflow.read_text(encoding="utf-8")
         self.workflow.write_text(text.replace("FAKE_STEP: fix-build", "FAKE_STEP: fix-noop"), encoding="utf-8")
@@ -127,6 +137,12 @@ class WorkflowFlowTests(unittest.TestCase):
         self.assertIn("Implement Phase 1: Setup", self.git_log())
         self.assertNotIn("Implement Phase 2: Core", self.git_log())
         self.assertEqual(self.agent_log().count("fix-noop"), 2)
+        run_id = json.loads(result.stdout)["run_id"]
+        (self.root / "broken").unlink()
+        resumed = specify(self.root, "resume", run_id, "--json")
+        self.assertEqual(json.loads(resumed.stdout)["status"], "completed", resumed.stdout + resumed.stderr)
+        self.assertEqual(self.agent_log().count("fix-noop"), 2)
+        self.assertIn("Implement Phase 2: Core", self.git_log())
 
 
 if __name__ == "__main__":

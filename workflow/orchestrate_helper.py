@@ -1,19 +1,56 @@
+import base64
+import csv
 import json
 import os
 import re
-import socket
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
-LOCK_STALE_SECONDS = 3600
-PHASE_HEADING = re.compile(r"^##\s+(Phase\b.*|Convergence\b.*)$", re.IGNORECASE)
+HOME = Path(__file__).resolve().parent.parent
+WORKFLOWS = {
+    "orchestrate": HOME / "workflow" / "orchestrate.yml",
+    "revise": HOME / "workflow" / "revise.yml",
+    "fix": HOME / "workflow" / "fix.yml",
+    "constitution": HOME / "workflow" / "constitution.yml",
+}
+VERIFY_TIMEOUT_SECONDS = 900
+COMMAND_NOT_FOUND = 127
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+VERIFY_WRAPPER = """$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$PSStyle.OutputRendering = 'PlainText'
+try {{
+{command}
+}} catch [System.Management.Automation.CommandNotFoundException] {{
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit {not_found}
+}}
+exit $LASTEXITCODE
+"""
+PHASE_HEADING = re.compile(r"^#{2,3}\s+(Phase\b.*|Convergence\b.*)$", re.IGNORECASE)
 TASK_LINE = re.compile(r"^\s*-\s+\[( |x|X)\]\s+(.*)$")
 VERIFY_BLOCK = re.compile(r"```verify\s*\n(.*?)```", re.DOTALL)
-PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9_]+\]")
+TEMPLATE_TOKENS = re.compile(
+    r"\[(PROJECT_NAME|PRINCIPLE_\d+_NAME|PRINCIPLE_\d+_DESCRIPTION|SECTION_\d+_NAME|SECTION_\d+_CONTENT"
+    r"|CONSTITUTION_VERSION|RATIFICATION_DATE|LAST_AMENDED_DATE|GOVERNANCE_RULES)\]"
+)
+AZURE_DEVOPS_HOST = re.compile(r"(^|[@/.])(dev\.azure\.com|[\w-]+\.visualstudio\.com)[:/]", re.IGNORECASE)
+GITHUB_HOST = re.compile(r"(^|[@/])github\.com[:/]", re.IGNORECASE)
 HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 PRIORITY = re.compile(r"\s*\(Priority:[^)]*\)", re.IGNORECASE)
+MANUAL_TASK = re.compile(r"\[manual\]", re.IGNORECASE)
+PROPOSED_SPLIT = re.compile(r"^#{1,6}\s+Proposed split\b", re.IGNORECASE | re.MULTILINE)
+SYNC_IMPACT_REPORT = re.compile(r"<!--(?:(?!-->).)*?Sync Impact Report.*?-->\s*", re.DOTALL | re.IGNORECASE)
+SPAWN_MARKER = "=== orchestrate: "
+LOG_TAIL_LINES = 30
+LOCK_STALE_SECONDS = 120
 
 
 class HelperError(Exception):
@@ -24,24 +61,60 @@ def emit(data):
     print(json.dumps(data))
 
 
-def git(root, *args, check=True):
-    result = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+def git(root, *args, check=True, keep_indent=False):
+    result = subprocess.run(
+        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
     if check and result.returncode != 0:
         raise HelperError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    if keep_indent:
+        return result.stdout.rstrip()
     return result.stdout.strip()
 
 
-def feature_dir(root):
-    pointer = root / ".specify" / "feature.json"
-    if not pointer.is_file():
-        raise HelperError(".specify/feature.json not found; run speckit.specify first")
-    value = json.loads(pointer.read_text(encoding="utf-8")).get("feature_directory")
-    if not value:
-        raise HelperError(".specify/feature.json has no feature_directory")
-    path = Path(value)
-    if not path.is_absolute():
-        path = root / path
-    return path
+def read_json(path, default=None):
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HelperError(f"cannot read {path}: {error}") from error
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def runs_dir(root):
+    return root / ".specify" / "workflows" / "runs"
+
+
+def orchestrate_dir(root):
+    return root / ".specify" / "orchestrate"
+
+
+def meta_path(root, run_id):
+    return orchestrate_dir(root) / f"{run_id}.json"
+
+
+def load_meta(root, run_id):
+    if not run_id:
+        return {}
+    return read_json(meta_path(root, run_id), {})
+
+
+def save_meta(root, run_id, **values):
+    meta = load_meta(root, run_id)
+    meta.update(values)
+    write_json(meta_path(root, run_id), meta)
+    return meta
+
+
+def load_state(root, run_id):
+    if not run_id:
+        return None
+    return read_json(runs_dir(root) / run_id / "state.json")
 
 
 def relative(root, path):
@@ -51,33 +124,103 @@ def relative(root, path):
         return path.as_posix()
 
 
-def exclude_run_state(root):
+def pointer_dir(root):
+    pointer = read_json(root / ".specify" / "feature.json")
+    if not pointer or not pointer.get("feature_directory"):
+        raise HelperError(".specify/feature.json has no feature_directory; run speckit.specify first")
+    path = Path(pointer["feature_directory"])
+    return path if path.is_absolute() else root / path
+
+
+def feature_dir(root, env):
+    meta = load_meta(root, env.get("ORCH_RUN_ID", ""))
+    if meta.get("dir"):
+        return root / meta["dir"]
+    return pointer_dir(root)
+
+
+def exclude_local_state(root):
     exclude = Path(git(root, "rev-parse", "--git-path", "info/exclude"))
     if not exclude.is_absolute():
         exclude = root / exclude
-    entry = ".specify/workflows/runs/"
+    prefix = git(root, "rev-parse", "--show-prefix")
+    entries = [f"/{prefix}.specify/workflows/runs/", f"/{prefix}.specify/orchestrate/"]
     existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
-    if entry not in existing.splitlines():
+    missing = [entry for entry in entries if entry not in existing.splitlines()]
+    if missing:
         exclude.parent.mkdir(parents=True, exist_ok=True)
         with exclude.open("a", encoding="utf-8") as handle:
             if existing and not existing.endswith("\n"):
                 handle.write("\n")
-            handle.write(entry + "\n")
+            handle.write("\n".join(missing) + "\n")
+
+
+def switch_branch(root, branch, base=""):
+    if git(root, "rev-parse", "--abbrev-ref", "HEAD") == branch:
+        return
+    if git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
+        git(root, "switch", branch)
+    elif base:
+        git(root, "switch", "-c", branch, base)
+    else:
+        git(root, "switch", "-c", branch)
+
+
+def strip_instruction(text, instruction):
+    words = instruction.split()
+    if not words:
+        return text
+    pattern = re.compile(r"\s*" + r"\s+".join(re.escape(word) for word in words))
+    return pattern.sub("", text)
 
 
 def action_feature(root, env):
-    directory = feature_dir(root)
+    directory = pointer_dir(root)
     branch = directory.name
-    current = git(root, "rev-parse", "--abbrev-ref", "HEAD")
-    if current != branch:
-        exists = git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
-        if exists:
-            git(root, "switch", branch)
-        else:
-            git(root, "switch", "-c", branch)
+    spec = directory / "spec.md"
+    instruction = env.get("ORCH_STRIP", "")
+    if instruction and spec.is_file():
+        text = spec.read_text(encoding="utf-8")
+        cleaned = strip_instruction(text, instruction)
+        if cleaned != text:
+            spec.write_text(cleaned, encoding="utf-8")
+    switch_branch(root, branch, env.get("ORCH_BASE", ""))
     (directory / "orchestrator").mkdir(parents=True, exist_ok=True)
-    exclude_run_state(root)
-    return {"dir": relative(root, directory), "branch": branch}
+    exclude_local_state(root)
+    result = {"dir": relative(root, directory), "branch": branch}
+    if env.get("ORCH_RUN_ID"):
+        save_meta(root, env["ORCH_RUN_ID"], **result)
+    return result
+
+
+def activate(root, run_id):
+    meta = load_meta(root, run_id)
+    if not meta.get("dir"):
+        return False
+    current = git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    if current != meta["branch"] and git(root, "status", "--porcelain", "--untracked-files=no", "--", "."):
+        raise HelperError(
+            f"uncommitted changes on {current}; commit or stash them before switching to {meta['branch']}"
+        )
+    switch_branch(root, meta["branch"])
+    write_json(root / ".specify" / "feature.json", {"feature_directory": meta["dir"]})
+    return True
+
+
+def has_proposed_split(text):
+    return bool(PROPOSED_SPLIT.search(text))
+
+
+def clean_constitution(root):
+    path = root / ".specify" / "memory" / "constitution.md"
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    cleaned = SYNC_IMPACT_REPORT.sub("", text, count=1)
+    if cleaned == text:
+        return False
+    path.write_text(cleaned, encoding="utf-8")
+    return True
 
 
 def action_constitution(root, env):
@@ -85,26 +228,57 @@ def action_constitution(root, env):
     if not path.is_file():
         return {"status": "missing"}
     text = HTML_COMMENT.sub("", path.read_text(encoding="utf-8"))
-    if PLACEHOLDER.search(text):
+    if TEMPLATE_TOKENS.search(text):
         return {"status": "template"}
     return {"status": "ok"}
+
+
+def platform_of(url):
+    if AZURE_DEVOPS_HOST.search(url):
+        return "azure-devops"
+    if GITHUB_HOST.search(url):
+        return "github"
+    return "unsupported" if url else "none"
+
+
+def action_repo_check(root, env):
+    toplevel = git(root, "rev-parse", "--show-toplevel", check=False)
+    if not toplevel:
+        return {"repo": False}
+    origin = git(root, "remote", "get-url", "origin", check=False)
+    name = git(root, "config", "user.name", check=False)
+    email = git(root, "config", "user.email", check=False)
+    return {
+        "repo": True,
+        "toplevel": Path(toplevel).resolve().as_posix(),
+        "project_root": root.as_posix(),
+        "project_is_toplevel": Path(toplevel).resolve() == root,
+        "identity": {"name": name, "email": email},
+        "identity_ok": bool(name and email),
+        "origin": origin,
+        "platform": platform_of(origin),
+        "dirty": git(root, "status", "--porcelain", "--", ".", keep_indent=True).splitlines(),
+    }
 
 
 def action_commit(root, env):
     message = env.get("ORCH_MESSAGE", "").strip()
     if not message:
         raise HelperError("ORCH_MESSAGE is required")
-    exclude_run_state(root)
-    git(root, "add", "-A")
-    staged = git(root, "diff", "--cached", "--name-only")
-    if not staged:
+    meta = load_meta(root, env.get("ORCH_RUN_ID", ""))
+    current = git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    if meta.get("branch") and current != meta["branch"]:
+        raise HelperError(f"HEAD is on {current}, but this run commits to {meta['branch']}")
+    exclude_local_state(root)
+    git(root, "add", "-A", "--", ".")
+    if not git(root, "diff", "--cached", "--name-only", "--", "."):
         return {"committed": False}
-    git(root, "commit", "-q", "-m", message)
+    git(root, "commit", "-q", "-m", message, "--", ".")
     return {"committed": True, "sha": git(root, "rev-parse", "--short", "HEAD")}
 
 
 def action_signoff_checklists(root, env):
-    checklists = feature_dir(root) / "checklists"
+    checklists = feature_dir(root, env) / "checklists"
     ticked = 0
     if checklists.is_dir():
         for path in sorted(checklists.glob("*.md")):
@@ -118,27 +292,36 @@ def action_signoff_checklists(root, env):
 
 def parse_tasks(text):
     phases = []
-    current = {"phase": "", "open": [], "done": 0}
+    current = {"phase": "", "open": [], "manual": [], "done": 0}
     for line in text.splitlines():
         heading = PHASE_HEADING.match(line)
         if heading:
-            if current["phase"] or current["open"] or current["done"]:
+            if current["phase"] or current["open"] or current["manual"] or current["done"]:
                 phases.append(current)
-            current = {"phase": heading.group(1).strip(), "open": [], "done": 0}
+            current = {"phase": heading.group(1).strip(), "open": [], "manual": [], "done": 0}
             continue
         task = TASK_LINE.match(line)
         if task:
-            if task.group(1) == " ":
-                current["open"].append(task.group(2).strip())
-            else:
+            if task.group(1) != " ":
                 current["done"] += 1
-    if current["phase"] or current["open"] or current["done"]:
+            elif MANUAL_TASK.search(task.group(2)):
+                current["manual"].append(task.group(2).strip())
+            else:
+                current["open"].append(task.group(2).strip())
+    if current["phase"] or current["open"] or current["manual"] or current["done"]:
         phases.append(current)
     return phases
 
 
-def tasks_file(root):
-    path = feature_dir(root) / "tasks.md"
+def manual_tasks(root, env):
+    path = feature_dir(root, env) / "tasks.md"
+    if not path.is_file():
+        return []
+    return [task for phase in parse_tasks(path.read_text(encoding="utf-8")) for task in phase["manual"]]
+
+
+def tasks_file(root, env):
+    path = feature_dir(root, env) / "tasks.md"
     if not path.is_file():
         raise HelperError(f"{relative(root, path)} not found; run speckit.tasks first")
     return path
@@ -151,31 +334,53 @@ def phase_title(phase):
 
 
 def action_next_phase(root, env):
-    phases = parse_tasks(tasks_file(root).read_text(encoding="utf-8"))
-    for phase in phases:
-        if phase["open"]:
-            name = phase["phase"] or "Unphased tasks"
-            return {"phase": name, "title": phase_title(name), "remaining": len(phase["open"])}
-    return {"phase": "", "title": "", "remaining": 0}
+    run_id = env.get("ORCH_RUN_ID", "")
+    for phase in parse_tasks(tasks_file(root, env).read_text(encoding="utf-8")):
+        if not phase["open"]:
+            continue
+        name = phase["phase"]
+        remaining = len(phase["open"])
+        last = load_meta(root, run_id).get("last_phase") or {}
+        if run_id and last.get("phase") == name and remaining >= last.get("remaining", remaining + 1):
+            raise HelperError(
+                f"'{name or 'unphased tasks'}' made no progress: {remaining} task(s) still open after implementing it: "
+                + "; ".join(phase["open"])
+            )
+        if run_id:
+            save_meta(root, run_id, last_phase={"phase": name, "remaining": remaining})
+        if name:
+            return {
+                "phase": name,
+                "title": phase_title(name),
+                "scope": f"the unchecked tasks under the heading '{name}' in tasks.md",
+                "remaining": remaining,
+            }
+        return {
+            "phase": "unphased",
+            "title": "unphased tasks",
+            "scope": "the unchecked tasks in tasks.md that are not under any phase heading",
+            "remaining": remaining,
+        }
+    return {"phase": "", "title": "", "scope": "", "remaining": 0}
 
 
 def action_open_tasks(root, env):
-    phases = parse_tasks(tasks_file(root).read_text(encoding="utf-8"))
+    phases = parse_tasks(tasks_file(root, env).read_text(encoding="utf-8"))
     open_tasks = [task for phase in phases for task in phase["open"]]
-    result = {"count": len(open_tasks), "tasks": open_tasks}
+    manual = [task for phase in phases for task in phase["manual"]]
+    result = {"count": len(open_tasks), "tasks": open_tasks, "manual": manual}
     if env.get("ORCH_FAIL") == "1" and open_tasks:
         emit(result)
-        raise HelperError(f"{len(open_tasks)} task(s) still open after the review rounds")
+        raise HelperError(f"{len(open_tasks)} task(s) still open: " + "; ".join(open_tasks))
     return result
 
 
-def verify_commands(root):
-    plan = feature_dir(root) / "plan.md"
+def verify_commands(root, env):
+    plan = feature_dir(root, env) / "plan.md"
     if not plan.is_file():
         raise HelperError(f"{relative(root, plan)} not found; run speckit.plan first")
-    blocks = VERIFY_BLOCK.findall(plan.read_text(encoding="utf-8"))
     commands = []
-    for block in blocks:
+    for block in VERIFY_BLOCK.findall(plan.read_text(encoding="utf-8")):
         for line in block.splitlines():
             line = line.strip()
             if line and not line.startswith("#"):
@@ -183,66 +388,349 @@ def verify_commands(root):
     return commands
 
 
-def action_verify(root, env):
-    commands = verify_commands(root)
-    log_path = feature_dir(root) / "orchestrator" / "verify.log"
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    lines = []
-    failed = None
+def action_check_plan(root, env):
+    commands = verify_commands(root, env)
     if not commands:
-        failed = "(no verify block in plan.md)"
-        lines.append("plan.md has no ```verify block listing build and test commands.")
-    for command in commands:
-        result = subprocess.run(command, shell=True, cwd=root, capture_output=True, text=True)
-        lines.append(f"$ {command}\n(exit {result.returncode})\n{result.stdout}{result.stderr}")
-        if result.returncode != 0:
-            failed = command
-            break
-    log_path.write_text("\n".join(lines), encoding="utf-8")
-    result = {"ok": failed is None, "failed_command": failed or "", "log": relative(root, log_path)}
-    if env.get("ORCH_FAIL") == "1" and failed is not None:
+        raise HelperError("plan.md has no ```verify block with build and test commands")
+    return {"commands": commands}
+
+
+def verify_log_path(root, env):
+    run_id = env.get("ORCH_RUN_ID", "")
+    return orchestrate_dir(root) / (f"{run_id}-verify.log" if run_id else "verify.log")
+
+
+def pwsh_args(command):
+    script = VERIFY_WRAPPER.format(command=command, not_found=COMMAND_NOT_FOUND)
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return ["pwsh", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded]
+
+
+def kill_tree(process):
+    try:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+    except OSError:
+        pass
+    process.kill()
+    process.communicate()
+
+
+def verify_env():
+    return {key: value for key, value in os.environ.items() if not key.upper().startswith(("SPECKIT_", "ORCH_"))}
+
+
+def run_command(root, command, timeout):
+    process = subprocess.Popen(
+        pwsh_args(command), cwd=root, env=verify_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        output, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_tree(process)
+        return None, ""
+    return process.returncode, output.decode("utf-8", errors="replace")
+
+
+def action_verify(root, env):
+    result = run_verify(root, env, verify_commands(root, env), verify_log_path(root, env))
+    if env.get("ORCH_FAIL") == "1" and not result["ok"]:
         emit(result)
-        raise HelperError(f"verification still failing: {failed}")
+        raise HelperError(f"verification failing: {result['failed_command']} (log: {result['log']})")
     return result
 
 
-def lock_path(root, run_id):
-    if not run_id:
-        raise HelperError("run id is required")
-    return root / ".specify" / "workflows" / "runs" / run_id / "orchestrate.lock"
+def run_verify(root, env, commands, log_path, cwd=None):
+    timeout = int(env.get("ORCH_VERIFY_TIMEOUT") or VERIFY_TIMEOUT_SECONDS)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = []
+    failed = None
+    fixable = True
+    if not commands:
+        failed = "(no verify block in plan.md)"
+        fixable = False
+        lines.append("plan.md has no ```verify block listing build and test commands.")
+    for command in commands:
+        code, output = run_command(cwd or root, command, timeout)
+        if code is None:
+            lines.append(f"PS> {command}\n(timed out after {timeout}s: waiting for input or running in watch mode?)")
+            failed = command
+            fixable = False
+            break
+        lines.append(f"PS> {command}\n(exit {code})\n{output}")
+        if code != 0:
+            failed = command
+            fixable = code != COMMAND_NOT_FOUND
+            break
+    log_path.write_text("\n".join(lines), encoding="utf-8")
+    return {
+        "ok": failed is None,
+        "fixable": fixable,
+        "phase": env.get("ORCH_PHASE", ""),
+        "failed_command": failed or "",
+        "log": relative(root, log_path),
+    }
 
 
-def action_lock(root, env):
-    path = lock_path(root, env.get("ORCH_RUN_ID", ""))
-    me = {"host": socket.gethostname(), "session": env.get("ORCH_SESSION", ""), "time": int(time.time())}
-    if path.is_file() and env.get("ORCH_TAKEOVER") != "1":
-        holder = json.loads(path.read_text(encoding="utf-8"))
-        same = holder.get("host") == me["host"] and holder.get("session") == me["session"]
-        if not same:
-            age = me["time"] - int(holder.get("time", 0))
-            return {"locked": False, "holder": holder, "age_seconds": age, "stale": age > LOCK_STALE_SECONDS}
+def verify_on_base(root, base, command, log_path):
+    if not base or not command:
+        return None
+    folder = Path(tempfile.mkdtemp(prefix="orch-base-"))
+    checkout = folder / "base"
+    try:
+        git(root, "worktree", "add", "--detach", str(checkout), base)
+        prefix = git(root, "rev-parse", "--show-prefix")
+        return run_verify(root, {}, [command], log_path, cwd=checkout / prefix if prefix else checkout)
+    except HelperError:
+        return None
+    finally:
+        git(root, "worktree", "remove", "--force", str(checkout), check=False)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def pid_alive(pid):
+    if not pid:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    out = subprocess.run(
+        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace"
+    )
+    return any(len(row) > 1 and row[1] == str(pid) for row in csv.reader(out.stdout.splitlines()))
+
+
+def tool_settings(tool_id):
+    settings = read_json(HOME / "tools.json")
+    if tool_id not in settings["tools"]:
+        raise HelperError(f"tool must be one of {', '.join(settings['tools'])}")
+    return settings["tools"][tool_id]
+
+
+def stream_log(root, run_id):
+    return orchestrate_dir(root) / f"{run_id}-stream.log"
+
+
+def tail(path, lines=LOG_TAIL_LINES):
+    if not path.is_file():
+        return []
+    return path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+
+
+def last_launch_tail(path, lines=LOG_TAIL_LINES):
+    content = tail(path, 100000)
+    starts = [index for index, line in enumerate(content) if line.startswith(SPAWN_MARKER)]
+    if starts:
+        content = content[starts[-1] + 1:]
+    return content[-lines:]
+
+
+def new_run_id():
+    return os.urandom(4).hex()
+
+
+def workflow_args(name, inputs):
+    if name not in WORKFLOWS:
+        raise HelperError(f"workflow must be one of {', '.join(WORKFLOWS)}")
+    args = ["specify", "workflow", "run", str(WORKFLOWS[name]), "--json"]
+    for key, value in inputs.items():
+        args += ["--input", f"{key}={value}"]
+    return args
+
+
+def resume_args(run_id, inputs):
+    args = ["specify", "workflow", "resume", run_id, "--json"]
+    for key, value in inputs.items():
+        args += ["--input", f"{key}={value}"]
+    return args
+
+
+def popen_detached(args, **kwargs):
+    if os.name != "nt":
+        return subprocess.Popen(args, start_new_session=True, **kwargs)
+    flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+    try:
+        return subprocess.Popen(args, creationflags=flags | CREATE_BREAKAWAY_FROM_JOB, **kwargs)
+    except OSError:
+        return subprocess.Popen(args, creationflags=flags, **kwargs)
+
+
+def child_env(tool_id, run_id):
+    tool = tool_settings(tool_id)
+    return {
+        **os.environ, **tool.get("headless_env", {}), "SPECKIT_WORKFLOW_RUN_ID": run_id,
+        "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
+    }
+
+
+def spawn(root, args, run_id, tool_id):
+    env = child_env(tool_id, run_id)
+    executable = shutil.which(args[0]) or args[0]
+    log = stream_log(root, run_id)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    exclude_local_state(root)
+    with log.open("ab") as handle:
+        handle.write(f"{SPAWN_MARKER}{time.strftime('%Y-%m-%d %H:%M:%S')} {' '.join(args[1:4])}\n".encode("utf-8"))
+        handle.flush()
+        process = popen_detached(
+            [executable, *args[1:]], cwd=root, env=env, stdin=subprocess.PIPE, stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
+    process.stdin.close()
+    save_meta(root, run_id, pid=process.pid)
+    return process
+
+
+def busy_runs(root, ignore=()):
+    busy = []
+    if runs_dir(root).is_dir():
+        for path in runs_dir(root).glob("*/state.json"):
+            run_id = path.parent.name
+            if run_id in ignore:
+                continue
+            state = read_json(path, {}) or {}
+            if state.get("status") == "running" and pid_alive(load_meta(root, run_id).get("pid")):
+                busy.append(run_id)
+    return busy
+
+
+def lock_path(root):
+    return orchestrate_dir(root) / "launch.lock"
+
+
+def lock_owner_alive(path):
+    try:
+        pid = path.read_text(encoding="utf-8").strip()
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    return age < LOCK_STALE_SECONDS and pid_alive(pid)
+
+
+@contextmanager
+def launch_lock(root):
+    path = lock_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(me), encoding="utf-8")
-    return {"locked": True, "holder": me}
+    exclude_local_state(root)
+    for _ in range(2):
+        try:
+            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if lock_owner_alive(path):
+                raise HelperError("another orchestrate call is starting a run in this checkout; try again in a moment")
+            path.unlink(missing_ok=True)
+            continue
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            file.write(str(os.getpid()))
+        break
+    else:
+        raise HelperError(f"cannot take the launch lock {path}")
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
-def action_unlock(root, env):
-    path = lock_path(root, env.get("ORCH_RUN_ID", ""))
-    if path.is_file():
-        path.unlink()
-    return {"unlocked": True}
+def ensure_idle(root, ignore=()):
+    busy = busy_runs(root, ignore=ignore)
+    if busy:
+        raise HelperError(f"run {busy[0]} is still running in this checkout; wait for it, or check it with: orchestrate status")
+
+
+def recover_run(root, run_id):
+    state_path = runs_dir(root) / run_id / "state.json"
+    state = read_json(state_path)
+    if not state or state.get("status") != "running":
+        return False
+    pid = load_meta(root, run_id).get("pid")
+    if pid_alive(pid):
+        raise HelperError(f"run {run_id} is still running (pid {pid})")
+    state["status"] = "failed"
+    state["error"] = state.get("error") or "Interrupted: the process running this workflow stopped."
+    write_json(state_path, state)
+    return True
+
+
+def failed_step(state):
+    failures = [
+        (key, value) for key, value in (state.get("step_results") or {}).items()
+        if isinstance(value, dict) and value.get("status") == "failed" and value.get("type") != "workflow"
+    ]
+    if not failures:
+        return None
+    key, value = failures[-1]
+    output = value.get("output") or {}
+    detail = {"step": key.split(":")[1] if ":" in key else key, "error": value.get("error") or ""}
+    stderr = (output.get("stderr") or "").strip()
+    if stderr:
+        detail["stderr"] = stderr[-2000:]
+    stdout = (output.get("stdout") or "").strip()
+    if stdout:
+        try:
+            detail["data"] = json.loads(stdout.splitlines()[0])
+        except ValueError:
+            detail["stdout_tail"] = stdout[-2000:]
+    return detail
+
+
+def pushed(root, branch):
+    return bool(branch) and bool(git(root, "rev-parse", "--abbrev-ref", f"{branch}@{{upstream}}", check=False))
+
+
+def run_summary(root, run_id):
+    state = load_state(root, run_id)
+    if not state:
+        return {"run_id": run_id, "status": "unknown", "log_tail": last_launch_tail(stream_log(root, run_id))}
+    meta = load_meta(root, run_id)
+    inputs = state.get("inputs") or {}
+    status = state.get("status")
+    summary = {
+        "run_id": run_id,
+        "status": status,
+        "spec": (inputs.get("spec") or "")[:160],
+        "dir": meta.get("dir", ""),
+        "branch": meta.get("branch", ""),
+        "base_branch": inputs.get("base_branch", ""),
+        "tool": meta.get("tool", ""),
+        "updated_at": state.get("updated_at"),
+        "alive": pid_alive(meta.get("pid")) if status == "running" else False,
+    }
+    if status == "paused":
+        summary["gate"] = state.get("current_step_id")
+    if status == "failed":
+        summary["failure"] = failed_step(state) or {
+            "step": state.get("current_step_id") or "", "error": state.get("error") or "",
+        }
+        summary["log_tail"] = last_launch_tail(stream_log(root, run_id))
+    if status == "completed":
+        summary["pushed"] = pushed(root, summary["branch"])
+        summary["pr_url"] = meta.get("pr_url", "")
+    return summary
+
+
+def list_runs(root):
+    runs = []
+    if runs_dir(root).is_dir():
+        for path in sorted(runs_dir(root).glob("*/state.json")):
+            if (read_json(path, {}) or {}).get("workflow_id") == "orchestrate":
+                runs.append(run_summary(root, path.parent.name))
+    runs.sort(key=lambda run: run.get("updated_at") or "", reverse=True)
+    return [run for run in runs if run["status"] != "completed" or not run.get("pr_url")]
 
 
 ACTIONS = {
     "feature": action_feature,
-    "constitution": action_constitution,
     "commit": action_commit,
     "signoff-checklists": action_signoff_checklists,
     "next-phase": action_next_phase,
     "open-tasks": action_open_tasks,
+    "check-plan": action_check_plan,
     "verify": action_verify,
-    "lock": action_lock,
-    "unlock": action_unlock,
 }
 
 
