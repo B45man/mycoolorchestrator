@@ -6,7 +6,7 @@
 
 The original design assumed the orchestrator would start subagents itself and keep its own state file. During the spike it turned out that Spec Kit 1.4 ships a workflow engine: YAML steps, gates, loops, persisted and resumable runs, and headless dispatch to each tool's CLI. The design was rebuilt on top of it:
 
-- **`workflow/orchestrate.yml`** is the orchestration: every agent step is a fresh headless agent (`claude -p`, `codex exec`, ...).
+- **`workflow/orchestrate.yml`** is the orchestration: every agent step is a fresh headless agent (`claude -p` or `copilot -p`).
 - **`orchestrate.py`** is the orchestrator (decided 2026-11-27): a script that does preparation, gates, gate feedback, failures, status, push and PR, interactively in a terminal or as JSON for the skill. Gate summaries come from headless brief steps in the workflow, so the orchestrator needs no LLM.
 - **`skill/SKILL.md`** is a thin wrapper around `orchestrate --json` for talking to it through Claude Code or Copilot.
 - **`workflow/orchestrate_helper.py`** does the deterministic work: feature branch, commits, checklist sign-off, phase tracking, verify commands, busy check.
@@ -38,23 +38,23 @@ Windows only, PowerShell 7 (`pwsh`), Azure DevOps and GitHub as the only git hos
    - After each phase, run the build and test commands from `plan.md`.
    - On failure, a fix agent gets the output, at most 2 attempts.
    - A phase that passes is committed.
-   - A phase that still fails stays uncommitted. The failure goes into the state file and the user is asked what to do.
+   - A phase that still fails stays uncommitted. The run stops as failed and the user is asked what to do (retry, fix with instructions, revise a file, or stop).
 6. **Finish**
-   - A review agent checks the full diff against the spec, constitution and checklists. Findings go to a fix agent, at most 2 rounds.
+   - A converge agent reviews the full diff against the spec, constitution and checklists and adds findings as a Convergence phase in `tasks.md`, which is implemented and verified like the other phases.
    - Every task in `tasks.md` is ticked, or flagged with a reason.
    - Final report: what was built, deviations from the plan, open issues, how to test it manually.
    - Ask once, then push and open the PR.
 
 ## State and resume
 
-- All output lives in the target repo under `specs/<feature>/`, next to the Spec Kit files.
-- `state.json` is written by the helper scripts. `status.md` is generated from it for humans.
-- Each step writes a handoff (decisions, files touched, open issues, what the next step needs).
-- `/orchestrate what's next?` (natural-language intent, confirm if unsure) lists every unfinished run with its open questions and pending approvals.
+- All output lives in the target repo under `specs/<feature>/`, next to the Spec Kit files; the briefs, questions, verify logs, analysis and report go in `specs/<feature>/orchestrator/`.
+- Run state is Spec Kit's own `state.json`; the driver keeps per-run metadata (branch, tool, pid, PR url) in `.specify/orchestrate/<run>.json`. Both are kept out of commits.
+- `/orchestrate what's next?` (natural-language intent, confirm if unsure) runs `orchestrate status`, which lists every unfinished run with what it waits for. A run whose state file can't be read is listed as unreadable instead of breaking the list.
 
 ## Git
 
-- Spec Kit creates the feature branch.
+- `specify` picks the feature number and name; the helper's `feature` step creates the branch from the base branch, and refuses when a branch with that name already exists from another run.
+- `.specify/feature.json` (Spec Kit's pointer to the active feature) is local state: it is never committed, and the driver rewrites it when switching runs.
 - Commits happen per approved gate and per verified implement phase. Push and PR happen after a final confirmation.
 - Commits use the target repo's configured git identity. Commit messages and PR bodies never mention AI.
 
@@ -81,7 +81,9 @@ Windows only, PowerShell 7 (`pwsh`), Azure DevOps and GitHub as the only git hos
 ## Resume and concurrency
 
 - Clarify answers, checklist focus and gate approvals are stored as run inputs in Spec Kit's `state.json`, so a resumed run continues where it stopped and never asks them again.
-- Starting, resuming, revise and fix runs and the push are refused while a workflow process is really running in the checkout (run status `running` and its pid alive). Paused, failed and finished runs never block. A short launch lock around that check and the process start keeps two calls from both passing the check. Switching to another run's branch is refused while tracked files have uncommitted changes.
+- Starting, resuming, revise and fix runs and the push are refused while a workflow process is really running in the checkout: its pid is alive and its status is `running`, or it was started less than two minutes ago (before the engine writes its first state). Paused, failed and finished runs never block.
+- A launch lock (`.specify/orchestrate/launch.lock`, created atomically with the owner's pid in it) is held around that check and the process start, so two calls can't both pass it. A lock is only taken over when its owner is dead or it is over an hour old, and a caller only ever deletes its own lock.
+- Switching to a run's branch is refused while files outside that run's own folder are uncommitted or untracked, because they would move along and land in its commits. For a finished run (nothing left to commit) only tracked changes block. Files that belong to another run always block, and so does starting a new run while another run has uncommitted files; the message says how to commit or stash them. A run whose branch was deleted is never recreated, and a run with an open PR is reported as done without touching the checkout.
 
 ## PR and permissions
 
@@ -90,7 +92,7 @@ Windows only, PowerShell 7 (`pwsh`), Azure DevOps and GitHub as the only git hos
 
 ## Research spike (before the settings file and adapters)
 
-Per tool (Claude Code, Copilot, Codex, Gemini CLI, Cursor), written up as `RESEARCH.md`:
+Per tool (Claude Code, Copilot, and the since dropped Codex, Gemini CLI, Cursor), written up as `RESEARCH.md`:
 
 - where user-level skills, agents and commands live, on Linux and on Windows
 - whether it can start subagents, and how

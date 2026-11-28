@@ -179,8 +179,11 @@ def yes(value):
     return str(value).strip().lower() in ("y", "yes", "true", "1")
 
 
-def preflight(root, answers, explicit_tool):
-    notes = []
+def stash_name(answers):
+    return f"{STASH_PREFIX}{(answers.get('request') or '')[:60]}"
+
+
+def preflight(root, answers, explicit_tool, notes):
     repo = h.action_repo_check(root, {})
     if not repo["repo"]:
         raise blocked("This folder is not a git repository.")
@@ -214,6 +217,13 @@ def preflight(root, answers, explicit_tool):
         if not install_speckit:
             notes.append(f"Continuing with Spec Kit {installed} instead of the pinned {pinned}.")
     if repo["dirty"]:
+        foreign = h.foreign_runs(root, [h.porcelain_path(line) for line in repo["dirty"]])
+        if foreign:
+            other, folder = next(iter(foreign.items()))
+            raise blocked(
+                f"Run {other} has uncommitted files in {folder}. They would end up in this run. "
+                + h.set_aside_hint(other, folder)
+            )
         choice = answers.get("dirty")
         if choice not in ("stash", "carry", "abort"):
             raise question(
@@ -225,8 +235,9 @@ def preflight(root, answers, explicit_tool):
         if choice == "abort":
             raise Need({"need": "stopped", "message": "Stopped; nothing was changed."})
         if choice == "stash":
-            run(root, "git", "stash", "push", "--include-untracked", "-m", f"{STASH_PREFIX}{answers['request'][:60]}", check=True)
-    if answers.get("dirty") == "stash" and STASH_PREFIX in h.git(root, "stash", "list", "-1", check=False):
+            run(root, "git", "stash", "push", "--include-untracked", "-m", stash_name(answers), check=True)
+            notes.append("Your changes are stashed; get them back later with: git stash pop")
+    elif answers.get("dirty") == "stash" and stash_name(answers) in h.git(root, "stash", "list", "-1", check=False):
         notes.append("Your changes are stashed; get them back later with: git stash pop")
     initialized = (root / ".specify" / "init-options.json").is_file()
     actions = {"tool": tool, "integration": integration, "install_speckit": install_speckit, "notes": notes,
@@ -276,6 +287,7 @@ def prepare(root, actions):
         run(root, "uv", "tool", "install", "--force", f"specify-cli=={pinned}", check=True)
     run(root, "git", "fetch", "origin", check=True)
     base = default_branch(root)
+    h.restore_pointer(root)
     run(root, "git", "switch", base, check=True)
     run(root, "git", "pull", "--ff-only", check=True)
     integration = actions["integration"]
@@ -343,7 +355,12 @@ def start(root, answers, explicit_tool=None):
     request = (answers.get("request") or "").strip()
     if not request:
         raise blocked("No feature request given.")
-    actions = preflight(root, answers, explicit_tool)
+    notes = []
+    try:
+        actions = preflight(root, answers, explicit_tool, notes)
+    except Need as stop:
+        stop.data["notes"] = notes + stop.data.get("notes", [])
+        raise
     try:
         base = prepare(root, actions)
         run_id = h.new_run_id()
@@ -368,7 +385,7 @@ def start(root, answers, explicit_tool=None):
 
 def resume(root, run_id, inputs, tool):
     with h.launch_lock(root):
-        h.ensure_idle(root, ignore={run_id})
+        h.ensure_idle(root)
         h.recover_run(root, run_id)
         h.activate(root, run_id)
         before = (h.load_state(root, run_id) or {}).get("updated_at")
@@ -404,13 +421,8 @@ def section(text, title):
 
 
 def outside_feature(root, directory):
-    prefix = h.relative(root, directory).rstrip("/") + "/"
-    changed = []
-    for line in h.git(root, "status", "--porcelain", "--untracked-files=all", "--", ".", keep_indent=True).splitlines():
-        path = line[3:].split(" -> ")[-1].strip('"')
-        if not path.startswith(prefix):
-            changed.append(path)
-    return changed
+    folder = h.relative(root, directory)
+    return [path for path in (h.porcelain_path(line) for line in h.dirty_paths(root, "all")) if not h.inside(path, folder)]
 
 
 def group_paths(paths, limit=8):
@@ -434,7 +446,10 @@ def baseline(root, run_id):
         return cached["result"]
     progress("  checking the verification commands on the current code")
     log_path = h.orchestrate_dir(root) / f"{run_id}-baseline.log"
-    result = h.run_verify(root, {}, commands, log_path)
+    with h.launch_lock(root):
+        h.ensure_idle(root)
+        h.activate(root, run_id)
+        result = h.run_verify(root, {}, commands, log_path)
     result.pop("phase", None)
     if not result["ok"]:
         result["log_tail"] = h.tail(log_path, 15)
@@ -506,7 +521,9 @@ def base_check(root, run_id, summary, command):
                   "meaning": f"The command passes on {base}, so this feature's changes break it."}
     else:
         result = {"checked": True, "fails_on_base": True, "log": outcome["log"],
-                  "meaning": f"The command also fails on a clean checkout of {base}: an environment or pre-existing problem, not this feature."}
+                  "meaning": f"The command also fails on a clean checkout of {base}, so the problem probably predates this "
+                             "feature. That checkout has no untracked or ignored files (packages, .env, local config), "
+                             "so compare both logs before blaming the environment."}
     h.save_meta(root, run_id, base_check={"key": key, "result": result})
     return result
 
@@ -534,11 +551,28 @@ def azure_description(report, link):
     return report[: AZURE_DESCRIPTION_LIMIT - len(suffix)].rstrip() + suffix
 
 
+def open_pr_url(root, branch):
+    result = run(root, "gh", "pr", "view", branch, "--json", "url,state")
+    if result.returncode != 0:
+        return ""
+    try:
+        pr = json.loads(result.stdout)
+    except ValueError:
+        return ""
+    return pr.get("url", "") if pr.get("state") == "OPEN" else ""
+
+
 def create_pr(root, platform, run_id, branch, base, title, report_path, dir_link):
     if platform == "github":
+        existing = open_pr_url(root, branch)
+        if existing:
+            return existing
         result = run(root, "gh", "pr", "create", "--head", branch, "--base", base, "--title", title,
                      "--body-file", str(report_path), check=True)
-        return result.stdout.strip().splitlines()[-1]
+        lines = result.stdout.strip().splitlines()
+        if lines:
+            return lines[-1]
+        return open_pr_url(root, branch) or f"(pull request created for {branch})"
     work = h.orchestrate_dir(root)
     title_file = work / f"{run_id}-pr-title.txt"
     body_file = work / f"{run_id}-pr-description.md"
@@ -570,6 +604,12 @@ def advance(root, run_id, answers, explicit_tool=None):
         raise blocked(f"Run {run_id} not found.", summary.get("log_tail", []))
     check_not_self_hosted(root)
     tool = resolve_tool(root, explicit_tool, {}, summary.get("tool"))
+    if status == "completed" and summary.get("pr_url"):
+        return {"need": "done", "run_id": run_id, "url": summary["pr_url"], "message": "The pull request is open."}
+    if status in ("paused", "completed") and summary.get("branch"):
+        with h.launch_lock(root):
+            h.ensure_idle(root)
+            h.activate(root, run_id, strict=status != "completed")
     if status == "running":
         if summary["alive"]:
             raise blocked(f"Run {run_id} is still running. Check again later with: orchestrate status")
@@ -659,6 +699,9 @@ def status_need(root):
             entry["waiting_for"] = "push and pull request"
         elif summary["status"] == "running":
             entry["waiting_for"] = "running" if summary["alive"] else "interrupted, resume it"
+        elif summary["status"] == "unreadable":
+            entry["waiting_for"] = "state file unreadable"
+            entry["error"] = summary.get("error", "")
         runs.append(entry)
     return {"need": "status", "runs": runs}
 
@@ -808,7 +851,15 @@ def load_answers(path):
     file.unlink(missing_ok=True)
     if not isinstance(data, dict):
         raise blocked("The answers file must contain a JSON object.")
-    return data
+    return {key: answer_text(value) for key, value in data.items()}
+
+
+def answer_text(value):
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    return str(value)
 
 
 def main(argv=None):
@@ -853,6 +904,16 @@ def main(argv=None):
             print(json.dumps(step(root, run_id, answers, args.tool)))
             return 0
         return interactive(root, run_id, answers, args.tool)
+    except h.HelperError as error:
+        need = {"need": "blocked", "message": str(error), "fix": []}
+        if args.json:
+            print(json.dumps(need))
+            return 0
+        show(need)
+        return 1
+    except EOFError:
+        print("\nStopped: no more input.", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         print("\nStopped. A workflow that was running keeps going in the background; see: orchestrate status", file=sys.stderr)
         return 130

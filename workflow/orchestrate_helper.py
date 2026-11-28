@@ -19,6 +19,7 @@ WORKFLOWS = {
     "constitution": HOME / "workflow" / "constitution.yml",
 }
 VERIFY_TIMEOUT_SECONDS = 900
+VERIFY_BUDGET_SECONDS = 1700
 COMMAND_NOT_FOUND = 127
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_NO_WINDOW = 0x08000000
@@ -50,7 +51,14 @@ PROPOSED_SPLIT = re.compile(r"^#{1,6}\s+Proposed split\b", re.IGNORECASE | re.MU
 SYNC_IMPACT_REPORT = re.compile(r"<!--(?:(?!-->).)*?Sync Impact Report.*?-->\s*", re.DOTALL | re.IGNORECASE)
 SPAWN_MARKER = "=== orchestrate: "
 LOG_TAIL_LINES = 30
-LOCK_STALE_SECONDS = 120
+LOCK_STALE_SECONDS = 3600
+SPAWN_GRACE_SECONDS = 120
+POINTER = ".specify/feature.json"
+SESSION_ENV = (
+    "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH",
+)
 
 
 class HelperError(Exception):
@@ -75,15 +83,32 @@ def git(root, *args, check=True, keep_indent=False):
 def read_json(path, default=None):
     if not path.is_file():
         return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise HelperError(f"cannot read {path}: {error}") from error
+    for attempt in range(5):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return default
+        except (PermissionError, ValueError) as error:
+            if attempt == 4:
+                raise HelperError(f"cannot read {path}: {error}") from error
+            time.sleep(0.05)
+        except OSError as error:
+            raise HelperError(f"cannot read {path}: {error}") from error
 
 
 def write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    staging = path.with_name(f".{path.name}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
+    staging.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(staging, path)
+            return
+        except PermissionError:
+            if attempt == 4:
+                staging.unlink(missing_ok=True)
+                raise
+            time.sleep(0.05)
 
 
 def runs_dir(root):
@@ -144,7 +169,7 @@ def exclude_local_state(root):
     if not exclude.is_absolute():
         exclude = root / exclude
     prefix = git(root, "rev-parse", "--show-prefix")
-    entries = [f"/{prefix}.specify/workflows/runs/", f"/{prefix}.specify/orchestrate/"]
+    entries = [f"/{prefix}.specify/workflows/runs/", f"/{prefix}.specify/orchestrate/", f"/{prefix}{POINTER}"]
     existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
     missing = [entry for entry in entries if entry not in existing.splitlines()]
     if missing:
@@ -155,11 +180,17 @@ def exclude_local_state(root):
             handle.write("\n".join(missing) + "\n")
 
 
-def switch_branch(root, branch, base=""):
+def branch_exists(root, branch):
+    return bool(git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False))
+
+
+def switch_branch(root, branch, base="", create=True):
     if git(root, "rev-parse", "--abbrev-ref", "HEAD") == branch:
         return
-    if git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False):
+    if branch_exists(root, branch):
         git(root, "switch", branch)
+    elif not create:
+        raise HelperError(f"branch {branch} no longer exists")
     elif base:
         git(root, "switch", "-c", branch, base)
     else:
@@ -184,6 +215,12 @@ def action_feature(root, env):
         cleaned = strip_instruction(text, instruction)
         if cleaned != text:
             spec.write_text(cleaned, encoding="utf-8")
+    run_id = env.get("ORCH_RUN_ID", "")
+    current = git(root, "rev-parse", "--abbrev-ref", "HEAD")
+    if run_id and current != branch and branch_exists(root, branch) and load_meta(root, run_id).get("branch") != branch:
+        raise HelperError(
+            f"branch {branch} already exists from an earlier run; delete or rename it (git branch -D {branch}) and retry"
+        )
     switch_branch(root, branch, env.get("ORCH_BASE", ""))
     (directory / "orchestrator").mkdir(parents=True, exist_ok=True)
     exclude_local_state(root)
@@ -193,18 +230,99 @@ def action_feature(root, env):
     return result
 
 
-def activate(root, run_id):
+def porcelain_path(line):
+    return line[3:].split(" -> ")[-1].strip('"')
+
+
+def restore_pointer(root):
+    if git(root, "ls-files", "--", POINTER) and git(root, "status", "--porcelain", "--", POINTER):
+        git(root, "checkout", "--", POINTER)
+
+
+def dirty_paths(root, untracked="normal"):
+    prefix = git(root, "rev-parse", "--show-prefix")
+    lines = git(root, "status", "--porcelain", f"--untracked-files={untracked}", "--", ".", keep_indent=True).splitlines()
+    result = []
+    for line in lines:
+        if not line:
+            continue
+        path = porcelain_path(line)
+        if prefix and path.startswith(prefix):
+            path = path[len(prefix):]
+        if path != POINTER:
+            result.append(f"{line[:3]}{path}")
+    return result
+
+
+def inside(path, folder):
+    folder = folder.rstrip("/")
+    return path.rstrip("/") == folder or path.startswith(folder + "/")
+
+
+def write_pointer(root, directory):
+    path = root / POINTER
+    content = json.dumps({"feature_directory": directory}) + "\n"
+    if not path.is_file() or path.read_text(encoding="utf-8") != content:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def activate(root, run_id, strict=True):
     meta = load_meta(root, run_id)
     if not meta.get("dir"):
         return False
     current = git(root, "rev-parse", "--abbrev-ref", "HEAD")
-    if current != meta["branch"] and git(root, "status", "--porcelain", "--untracked-files=no", "--", "."):
-        raise HelperError(
-            f"uncommitted changes on {current}; commit or stash them before switching to {meta['branch']}"
-        )
-    switch_branch(root, meta["branch"])
-    write_json(root / ".specify" / "feature.json", {"feature_directory": meta["dir"]})
+    if current != meta["branch"]:
+        if not branch_exists(root, meta["branch"]):
+            raise HelperError(f"branch {meta['branch']} of run {run_id} no longer exists")
+        entries = [line for line in dirty_paths(root, "all") if not inside(porcelain_path(line), meta["dir"])]
+        paths = [porcelain_path(line) for line in entries]
+        foreign = foreign_runs(root, paths, run_id)
+        if foreign:
+            other, folder = next(iter(foreign.items()))
+            raise HelperError(
+                f"run {other} has uncommitted files in {folder} on {current}; they would move along to "
+                f"{meta['branch']}. {set_aside_hint(other, folder)}"
+            )
+        blocking = [porcelain_path(line) for line in entries if strict or not line.startswith("??")]
+        if blocking:
+            raise HelperError(
+                f"uncommitted or untracked files on {current} ({', '.join(blocking[:5])}) would move along to "
+                f"{meta['branch']} and end up in its commits; commit, stash (git stash -u) or remove them first, "
+                f"or switch yourself: git switch {meta['branch']}"
+            )
+        restore_pointer(root)
+    switch_branch(root, meta["branch"], create=False)
+    write_pointer(root, meta["dir"])
     return True
+
+
+def set_aside_hint(run_id, folder):
+    return (
+        f"Approve run {run_id}'s gate (orchestrate next {run_id}) to commit them, or set them aside with "
+        f"git stash push -u -- {folder} (delete the folder instead if you drop that run)."
+    )
+
+
+def foreign_runs(root, paths, run_id=None):
+    found = {}
+    directory = orchestrate_dir(root)
+    if not directory.is_dir():
+        return found
+    for path in directory.glob("*.json"):
+        if path.stem == run_id:
+            continue
+        try:
+            meta = read_json(path, {})
+        except HelperError:
+            continue
+        folder = (meta or {}).get("dir") if isinstance(meta, dict) else None
+        if not folder:
+            continue
+        prefix = folder.rstrip("/") + "/"
+        if any(inside(item, folder) or (item.endswith("/") and prefix.startswith(item)) for item in paths):
+            found[path.stem] = folder
+    return found
 
 
 def has_proposed_split(text):
@@ -257,7 +375,7 @@ def action_repo_check(root, env):
         "identity_ok": bool(name and email),
         "origin": origin,
         "platform": platform_of(origin),
-        "dirty": git(root, "status", "--porcelain", "--", ".", keep_indent=True).splitlines(),
+        "dirty": dirty_paths(root),
     }
 
 
@@ -270,10 +388,13 @@ def action_commit(root, env):
     if meta.get("branch") and current != meta["branch"]:
         raise HelperError(f"HEAD is on {current}, but this run commits to {meta['branch']}")
     exclude_local_state(root)
+    scope = ["--", ".", f":(exclude){POINTER}"]
     git(root, "add", "-A", "--", ".")
-    if not git(root, "diff", "--cached", "--name-only", "--", "."):
+    if git(root, "diff", "--cached", "--name-only", "--", POINTER):
+        git(root, "reset", "-q", "--", POINTER)
+    if not git(root, "diff", "--cached", "--name-only", *scope):
         return {"committed": False}
-    git(root, "commit", "-q", "-m", message, "--", ".")
+    git(root, "commit", "-q", "-m", message, *scope)
     return {"committed": True, "sha": git(root, "rev-parse", "--short", "HEAD")}
 
 
@@ -407,29 +528,41 @@ def pwsh_args(command):
 
 
 def kill_tree(process):
-    try:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
-    except OSError:
-        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     process.kill()
-    process.communicate()
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def verify_env():
-    return {key: value for key, value in os.environ.items() if not key.upper().startswith(("SPECKIT_", "ORCH_"))}
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.upper().startswith(("SPECKIT_", "ORCH_")) and key not in SESSION_ENV
+    }
+    env.setdefault("MSBUILDDISABLENODEREUSE", "1")
+    return env
 
 
 def run_command(root, command, timeout):
-    process = subprocess.Popen(
-        pwsh_args(command), cwd=root, env=verify_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
-    try:
-        output, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_tree(process)
-        return None, ""
-    return process.returncode, output.decode("utf-8", errors="replace")
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            pwsh_args(command), cwd=root, env=verify_env(), stdin=subprocess.DEVNULL, stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            process.wait(timeout=timeout)
+            code = process.returncode
+        except subprocess.TimeoutExpired:
+            kill_tree(process)
+            code = None
+        output.seek(0)
+        return code, output.read().decode("utf-8", errors="replace")
 
 
 def action_verify(root, env):
@@ -442,6 +575,7 @@ def action_verify(root, env):
 
 def run_verify(root, env, commands, log_path, cwd=None):
     timeout = int(env.get("ORCH_VERIFY_TIMEOUT") or VERIFY_TIMEOUT_SECONDS)
+    deadline = time.monotonic() + int(env.get("ORCH_VERIFY_BUDGET") or VERIFY_BUDGET_SECONDS)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     lines = []
     failed = None
@@ -451,9 +585,16 @@ def run_verify(root, env, commands, log_path, cwd=None):
         fixable = False
         lines.append("plan.md has no ```verify block listing build and test commands.")
     for command in commands:
-        code, output = run_command(cwd or root, command, timeout)
+        remaining = int(deadline - time.monotonic())
+        if remaining <= 0:
+            lines.append(f"PS> {command}\n(not run: the verify commands together took longer than the step allows)")
+            failed = command
+            fixable = False
+            break
+        limit = min(timeout, remaining)
+        code, output = run_command(cwd or root, command, limit)
         if code is None:
-            lines.append(f"PS> {command}\n(timed out after {timeout}s: waiting for input or running in watch mode?)")
+            lines.append(f"PS> {command}\n(timed out after {limit}s: waiting for input, running in watch mode, or too slow?)\n{output}")
             failed = command
             fixable = False
             break
@@ -562,8 +703,9 @@ def popen_detached(args, **kwargs):
 
 def child_env(tool_id, run_id):
     tool = tool_settings(tool_id)
+    base = {key: value for key, value in os.environ.items() if key not in SESSION_ENV}
     return {
-        **os.environ, **tool.get("headless_env", {}), "SPECKIT_WORKFLOW_RUN_ID": run_id,
+        **base, **tool.get("headless_env", {}), "SPECKIT_WORKFLOW_RUN_ID": run_id,
         "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1",
     }
 
@@ -582,19 +724,38 @@ def spawn(root, args, run_id, tool_id):
             stderr=subprocess.STDOUT,
         )
     process.stdin.close()
-    save_meta(root, run_id, pid=process.pid)
+    save_meta(root, run_id, pid=process.pid, spawned_at=time.time())
     return process
+
+
+def run_busy(root, run_id, meta):
+    if meta is None or not meta.get("pid"):
+        return False
+    if time.time() - float(meta.get("spawned_at") or 0) >= SPAWN_GRACE_SECONDS:
+        try:
+            state = load_state(root, run_id) or {}
+        except HelperError:
+            state = {"status": "running"}
+        if state.get("status") != "running":
+            return False
+    return pid_alive(meta.get("pid"))
 
 
 def busy_runs(root, ignore=()):
     busy = []
-    if runs_dir(root).is_dir():
-        for path in runs_dir(root).glob("*/state.json"):
-            run_id = path.parent.name
+    directory = orchestrate_dir(root)
+    if directory.is_dir():
+        for path in sorted(directory.glob("*.json")):
+            run_id = path.stem
             if run_id in ignore:
                 continue
-            state = read_json(path, {}) or {}
-            if state.get("status") == "running" and pid_alive(load_meta(root, run_id).get("pid")):
+            try:
+                meta = read_json(path, {})
+            except HelperError:
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if run_busy(root, run_id, meta):
                 busy.append(run_id)
     return busy
 
@@ -603,13 +764,36 @@ def lock_path(root):
     return orchestrate_dir(root) / "launch.lock"
 
 
-def lock_owner_alive(path):
+def read_lock(path):
     try:
-        pid = path.read_text(encoding="utf-8").strip()
-        age = time.time() - path.stat().st_mtime
+        return path.read_text(encoding="utf-8").strip(), time.time() - path.stat().st_mtime
     except OSError:
-        return False
-    return age < LOCK_STALE_SECONDS and pid_alive(pid)
+        return None, 0
+
+
+def lock_stale(owner, age):
+    if age >= LOCK_STALE_SECONDS:
+        return True
+    return bool(owner) and not pid_alive(owner)
+
+
+def clear_stale_lock(path, owner):
+    grave = path.with_name(f"launch.stale.{os.getpid()}.{os.urandom(4).hex()}")
+    try:
+        os.rename(path, grave)
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        raise HelperError(f"cannot clear the stale launch lock {path}: {error}") from error
+    taken = read_lock(grave)[0]
+    if taken != owner:
+        try:
+            os.link(grave, path)
+        except OSError:
+            pass
+        grave.unlink(missing_ok=True)
+        raise HelperError("another orchestrate call is starting a run in this checkout; try again in a moment")
+    grave.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -617,23 +801,51 @@ def launch_lock(root):
     path = lock_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     exclude_local_state(root)
-    for _ in range(2):
-        try:
-            handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if lock_owner_alive(path):
-                raise HelperError("another orchestrate call is starting a run in this checkout; try again in a moment")
-            path.unlink(missing_ok=True)
-            continue
-        with os.fdopen(handle, "w", encoding="utf-8") as file:
-            file.write(str(os.getpid()))
-        break
-    else:
-        raise HelperError(f"cannot take the launch lock {path}")
+    token = f"{os.getpid()}"
+    staging = path.with_name(f"launch.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+    staging.write_text(token, encoding="utf-8")
+    held = False
+    try:
+        for _ in range(3):
+            try:
+                os.link(staging, path)
+                held = True
+                break
+            except FileExistsError:
+                owner, age = read_lock(path)
+                if owner is None:
+                    continue
+                if not lock_stale(owner, age):
+                    raise HelperError(
+                        f"another orchestrate call is starting a run in this checkout; try again in a moment "
+                        f"(if none is, delete {path})"
+                    )
+                clear_stale_lock(path, owner)
+        if not held:
+            raise HelperError(f"cannot take the launch lock {path}")
+    finally:
+        staging.unlink(missing_ok=True)
     try:
         yield
     finally:
-        path.unlink(missing_ok=True)
+        for attempt in range(10):
+            if read_lock(path)[0] != token:
+                break
+            try:
+                path.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                time.sleep(0.1)
+
+
+def load_meta_safe(root, run_id):
+    try:
+        meta = load_meta(root, run_id)
+    except HelperError:
+        return {}
+    return meta if isinstance(meta, dict) else {}
 
 
 def ensure_idle(root, ignore=()):
@@ -717,8 +929,14 @@ def list_runs(root):
     runs = []
     if runs_dir(root).is_dir():
         for path in sorted(runs_dir(root).glob("*/state.json")):
-            if (read_json(path, {}) or {}).get("workflow_id") == "orchestrate":
-                runs.append(run_summary(root, path.parent.name))
+            run_id = path.parent.name
+            try:
+                if (read_json(path, {}) or {}).get("workflow_id") == "orchestrate":
+                    runs.append(run_summary(root, run_id))
+            except HelperError as error:
+                if load_meta_safe(root, run_id).get("tool"):
+                    runs.append({"run_id": run_id, "status": "unreadable", "error": str(error), "spec": "",
+                                 "branch": "", "updated_at": ""})
     runs.sort(key=lambda run: run.get("updated_at") or "", reverse=True)
     return [run for run in runs if run["status"] != "completed" or not run.get("pr_url")]
 

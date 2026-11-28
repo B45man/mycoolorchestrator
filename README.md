@@ -30,7 +30,7 @@ The flow:
 6. converge (review against spec, plan, tasks, constitution and checklists) → implement findings → verify with up to 2 fix attempts, up to 2 rounds → report → commit
 7. The script asks once, then pushes and opens the PR with `az repos pr create` or `gh pr create`, depending on where `origin` points.
 
-At each gate a headless agent writes a short brief (`specs/<feature>/orchestrator/brief-*.md`), so the gate shows a summary instead of whole documents. Feedback at a gate goes to a fresh revise agent, which also rewrites the brief. Everything the run produces lives in the target repo under `specs/<feature>/`. The run state lives in `.specify/workflows/runs/` and `.specify/orchestrate/`, both kept out of commits. A new run or resume is refused only while another workflow process is actually running in the same checkout; a short launch lock (`.specify/orchestrate/launch.lock`) keeps two calls from starting at the same moment.
+At each gate a headless agent writes a short brief (`specs/<feature>/orchestrator/brief-*.md`), so the gate shows a summary instead of whole documents. Feedback at a gate goes to a fresh revise agent, which also rewrites the brief. Everything the run produces lives in the target repo under `specs/<feature>/`. The run state lives in `.specify/workflows/runs/` and `.specify/orchestrate/`, both kept out of commits. A new run or resume is refused only while another workflow process is running (or was just started) in the same checkout; a launch lock (`.specify/orchestrate/launch.lock`) around that check keeps two calls from starting at the same moment. Switching to another run, or starting a new one, is refused while files that would move along to the other branch are uncommitted, for example the spec of a run still waiting at its spec gate.
 
 ## Install
 
@@ -59,11 +59,11 @@ Change them there if you want something stricter or looser.
 ## Good to know
 
 - The workflow commits with `git add -A`, so everything that isn't ignored ends up in the commits. Make sure the target repo's `.gitignore` covers build output before the first run.
-- The verify commands run one line at a time in `pwsh -NoProfile -NonInteractive`. A command that isn't found or times out (15 minutes by default) stops the run instead of starting fix attempts.
+- The verify commands run one line at a time in `pwsh -NoProfile -NonInteractive`. A command that isn't found or times out (15 minutes per command, about 28 minutes for all of them together) stops the run instead of starting fix attempts. Output is captured through a file, so build servers that stay running (MSBuild nodes, compiler servers) don't hold the step open; MSBuild node reuse is switched off for these commands.
 - Install the orchestrator outside the repository you run it on. It refuses to run from inside the target repo, because a phase could edit the running orchestrator.
 - The plan gate runs the verify commands once on the current code and warns when one already fails there, before any phase depends on it.
 - Tasks marked `[manual]` in `tasks.md` (for example testing on another machine) are skipped by the agents, don't count as open, and are listed at the end for you.
-- When a verify command keeps failing, the failure shows whether it also fails on a clean checkout of the base branch, which separates environment problems from problems in the feature.
+- When a verify command keeps failing, the failure shows whether it also fails on a clean checkout of the base branch, which helps separate pre-existing problems from problems in the feature. That clean checkout has no untracked or ignored files (restored packages, `.env`, local config), so compare both logs.
 - Copilot has not been run end to end yet. Check its permission behaviour on the first run.
 - Claude Code and Copilot must be installed as native executables (`claude.exe`, `copilot.exe`), not as npm `.cmd` shims: Spec Kit hands them multi-line prompts, which cmd.exe cuts off. The orchestrator refuses to start with a `.cmd` shim.
 

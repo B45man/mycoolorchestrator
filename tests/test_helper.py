@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -251,6 +252,15 @@ class EnvironmentTests(unittest.TestCase):
         env = helper.child_env("claude", "r1")
         self.assertEqual((env["PYTHONUNBUFFERED"], env["SPECKIT_WORKFLOW_RUN_ID"]), ("1", "r1"))
 
+    def test_session_variables_do_not_reach_child_processes(self):
+        session = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_MESSAGING_TOKEN": "t", "KEEP_ME": "x"}
+        with mock.patch.dict(os.environ, session):
+            for env in (helper.child_env("claude", "r1"), helper.verify_env()):
+                self.assertNotIn("CLAUDECODE", env)
+                self.assertNotIn("CLAUDE_CODE_SESSION_ID", env)
+                self.assertNotIn("CLAUDE_CODE_MESSAGING_TOKEN", env)
+                self.assertEqual(env["KEEP_ME"], "x")
+
 
 class LogTests(unittest.TestCase):
     def test_tail_starts_at_the_last_launch(self):
@@ -327,12 +337,31 @@ class VerifyTests(RepoTestCase):
         self.assertFalse(helper.verify_on_base(self.root, "main", command, log)["ok"])
         self.assertEqual(self.git("worktree", "list").count("\n"), 0)
 
+    @unittest.skipIf(os.name == "nt", "uses sh to leave a background process holding the output")
+    def test_background_process_holding_the_output_does_not_block(self):
+        self.write_plan("sh -c 'sleep 30 &'")
+        started = time.monotonic()
+        result = self.run_action("verify", ORCH_VERIFY_TIMEOUT="20")
+        self.assertTrue(result["ok"], (self.root / result["log"]).read_text(encoding="utf-8"))
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_commands_share_one_time_budget(self):
+        self.write_plan("Start-Sleep -Seconds 1\nStart-Sleep -Seconds 30")
+        started = time.monotonic()
+        result = self.run_action("verify", ORCH_VERIFY_BUDGET="8")
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["fixable"])
+        self.assertEqual(result["failed_command"], "Start-Sleep -Seconds 30")
+        self.assertIn("(exit 0)", (self.root / result["log"]).read_text(encoding="utf-8"))
+
     def test_timeout_is_not_fixable(self):
-        self.write_plan("Start-Sleep -Seconds 30")
+        self.write_plan("Write-Output 'partial output'; Start-Sleep -Seconds 30")
         result = self.run_action("verify", ORCH_VERIFY_TIMEOUT="2")
         self.assertFalse(result["ok"])
         self.assertFalse(result["fixable"])
         self.assertIn("timed out", (self.root / result["log"]).read_text(encoding="utf-8"))
+        self.assertIn("partial output", (self.root / result["log"]).read_text(encoding="utf-8"))
 
 
 class BusyTests(RepoTestCase):
@@ -382,6 +411,49 @@ class BusyTests(RepoTestCase):
             self.assertTrue(helper.lock_path(self.root).is_file())
         self.assertFalse(helper.lock_path(self.root).exists())
 
+    def test_freshly_spawned_run_is_busy_before_it_writes_state(self):
+        helper.save_meta(self.root, "r1", pid=os.getpid(), spawned_at=time.time())
+        self.assertEqual(helper.busy_runs(self.root), ["r1"])
+        self.write_state("r2", "paused", os.getpid())
+        helper.save_meta(self.root, "r2", spawned_at=time.time())
+        self.assertEqual(helper.busy_runs(self.root), ["r1", "r2"])
+        helper.save_meta(self.root, "r1", spawned_at=time.time() - helper.SPAWN_GRACE_SECONDS - 1)
+        self.assertEqual(helper.busy_runs(self.root), ["r2"])
+
+    def test_unreadable_state_does_not_break_listing_or_launching(self):
+        self.write_state("r1", "paused", self.dead_pid())
+        helper.save_meta(self.root, "r1", tool="claude")
+        (self.root / ".specify" / "workflows" / "runs" / "r1" / "state.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(helper.busy_runs(self.root), [])
+        runs = helper.list_runs(self.root)
+        self.assertEqual([(run["run_id"], run["status"]) for run in runs], [("r1", "unreadable")])
+
+    def test_empty_lock_file_counts_as_held(self):
+        helper.lock_path(self.root).parent.mkdir(parents=True, exist_ok=True)
+        helper.lock_path(self.root).write_text("", encoding="utf-8")
+        with self.assertRaises(helper.HelperError):
+            with helper.launch_lock(self.root):
+                pass
+        self.assertTrue(helper.lock_path(self.root).is_file())
+
+    def test_releasing_never_deletes_a_lock_taken_by_someone_else(self):
+        with helper.launch_lock(self.root):
+            helper.lock_path(self.root).unlink()
+            helper.lock_path(self.root).write_text("other", encoding="utf-8")
+        self.assertEqual(helper.lock_path(self.root).read_text(encoding="utf-8"), "other")
+        self.assertEqual(list(helper.lock_path(self.root).parent.glob("*.tmp")), [])
+
+    def test_an_old_lock_is_taken_over_without_leftovers(self):
+        path = helper.lock_path(self.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(os.getpid()), encoding="utf-8")
+        old = time.time() - helper.LOCK_STALE_SECONDS - 1
+        os.utime(path, (old, old))
+        with helper.launch_lock(self.root):
+            pass
+        self.assertFalse(path.exists())
+        self.assertEqual(list(path.parent.glob("launch.*")), [])
+
     def test_ensure_idle(self):
         self.write_state("r1", "running", os.getpid())
         with self.assertRaises(helper.HelperError):
@@ -423,6 +495,100 @@ class BranchTests(RepoTestCase):
             helper.activate(self.root, "r1")
         self.assertEqual(self.git("branch", "--show-current"), "main")
 
+    def test_activate_refuses_while_untracked_files_would_move_along(self):
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        self.git("switch", "-q", "main")
+        other = self.root / "specs" / "003-other"
+        other.mkdir(parents=True)
+        (other / "spec.md").write_text("other run's spec", encoding="utf-8")
+        with self.assertRaises(helper.HelperError) as caught:
+            helper.activate(self.root, "r1")
+        self.assertIn("specs/", str(caught.exception))
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+
+    def test_pointer_is_written_like_spec_kit_and_never_committed(self):
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        helper.activate(self.root, "r1")
+        pointer = self.root / ".specify" / "feature.json"
+        self.assertEqual(pointer.read_text(encoding="utf-8"), '{"feature_directory": "specs/002-thing"}\n')
+        (self.feature / "spec.md").write_text("spec", encoding="utf-8")
+        self.run_action("commit", ORCH_RUN_ID="r1", ORCH_MESSAGE="Add spec")
+        self.assertNotIn(".specify/feature.json", self.git("show", "--name-only", "--format=", "HEAD"))
+        self.assertEqual(helper.dirty_paths(self.root), [])
+
+    def test_tracked_pointer_does_not_block_switching(self):
+        self.git("add", "-f", ".specify/feature.json")
+        self.git("commit", "-q", "-m", "old pointer")
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        self.git("switch", "-q", "main")
+        (self.root / ".specify" / "feature.json").write_text('{"feature_directory": "specs/x"}', encoding="utf-8")
+        self.assertTrue(helper.activate(self.root, "r1"))
+        self.assertEqual(self.git("branch", "--show-current"), "002-thing")
+
+    def test_tracked_pointer_is_left_out_of_commits(self):
+        self.git("add", "-f", ".specify/feature.json")
+        self.git("commit", "-q", "-m", "old pointer")
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        (self.root / ".specify" / "feature.json").write_text('{"feature_directory": "specs/elsewhere"}\n', encoding="utf-8")
+        (self.feature / "spec.md").write_text("spec", encoding="utf-8")
+        self.run_action("commit", ORCH_RUN_ID="r1", ORCH_MESSAGE="Add spec")
+        self.assertEqual(self.git("show", "--name-only", "--format=", "HEAD"), "specs/002-thing/spec.md")
+
+    def test_own_untracked_files_do_not_block_switching_back(self):
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        (self.feature / "plan.md").write_text("plan", encoding="utf-8")
+        self.git("switch", "-q", "main")
+        self.assertTrue(helper.activate(self.root, "r1"))
+        self.assertEqual(self.git("branch", "--show-current"), "002-thing")
+
+    def test_unrelated_untracked_files_block_only_strict_switches(self):
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        self.git("switch", "-q", "main")
+        (self.root / "scratch.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises(helper.HelperError):
+            helper.activate(self.root, "r1")
+        self.assertTrue(helper.activate(self.root, "r1", strict=False))
+
+    def test_another_runs_files_block_even_when_tracked_and_modified(self):
+        other = self.root / "specs" / "001-other"
+        other.mkdir(parents=True)
+        (other / "tasks.md").write_text("- [ ] T001", encoding="utf-8")
+        self.git("add", "specs/001-other/tasks.md")
+        self.git("commit", "-q", "-m", "other")
+        helper.save_meta(self.root, "r0", dir="specs/001-other", branch="001-other")
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        self.git("switch", "-q", "main")
+        (other / "tasks.md").write_text("- [x] T001", encoding="utf-8")
+        with self.assertRaises(helper.HelperError) as caught:
+            helper.activate(self.root, "r1", strict=False)
+        self.assertIn("r0", str(caught.exception))
+        self.assertEqual(helper.foreign_runs(self.root, ["specs/001-other/tasks.md"]), {"r0": "specs/001-other"})
+
+    def test_missing_branch_is_not_recreated(self):
+        self.run_action("feature", ORCH_RUN_ID="r1")
+        self.git("switch", "-q", "main")
+        self.git("branch", "-D", "002-thing")
+        with self.assertRaises(helper.HelperError):
+            helper.activate(self.root, "r1")
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertNotIn("002-thing", self.git("branch"))
+
+    def test_dirty_paths_are_relative_to_a_subfolder_project(self):
+        project = self.root / "sub"
+        (project / "specs" / "001-a").mkdir(parents=True)
+        (project / "README.md").write_text("x", encoding="utf-8")
+        self.git("add", "sub/README.md")
+        self.git("commit", "-q", "-m", "sub")
+        (project / "specs" / "001-a" / "spec.md").write_text("spec", encoding="utf-8")
+        self.assertEqual(helper.dirty_paths(project), ["?? specs/"])
+        self.assertEqual(helper.dirty_paths(project, "all"), ["?? specs/001-a/spec.md"])
+
+    def test_feature_refuses_a_branch_left_by_another_run(self):
+        self.git("branch", "002-thing")
+        with self.assertRaises(helper.HelperError):
+            self.run_action("feature", ORCH_RUN_ID="r2")
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+
     def test_feature_branch_starts_from_base(self):
         self.git("switch", "-q", "-c", "elsewhere")
         self.git("commit", "-q", "--allow-empty", "-m", "not on main")
@@ -440,11 +606,13 @@ class CliTests(RepoTestCase):
         self.assertEqual(bad.returncode, 2)
         missing = subprocess.run([sys.executable, str(script), "commit"], cwd=self.root, capture_output=True, text=True)
         self.assertEqual(missing.returncode, 1)
+        (self.root / "a.txt").write_text("a\n", encoding="utf-8")
         with_arg = subprocess.run(
             [sys.executable, str(script), "commit", "ORCH_MESSAGE=Empty"],
             cwd=self.root, capture_output=True, text=True,
         )
         self.assertEqual(json.loads(with_arg.stdout), {"committed": True, "sha": self.git("rev-parse", "--short", "HEAD")})
+        self.assertNotIn(".specify/feature.json", self.git("show", "--name-only", "--format=", "HEAD"))
 
 
 if __name__ == "__main__":

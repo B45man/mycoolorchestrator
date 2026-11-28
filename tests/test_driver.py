@@ -141,6 +141,12 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.prs, [{"branch": "001-kelvin", "base": "main", "title": "Kelvin conversions"}])
         self.assertIn("refs/heads/001-kelvin", self.git("ls-remote", "origin"))
         self.assertEqual(driver.status_need(self.root)["runs"], [])
+        self.git("switch", "-q", "main")
+        self.git("branch", "-D", "001-kelvin")
+        (self.root / "scratch.txt").write_text("x", encoding="utf-8")
+        self.assertEqual(self.step(run_id)["need"], "done")
+        self.assertEqual(self.git("branch", "--show-current"), "main")
+        self.assertNotIn("001-kelvin", self.git("branch"))
 
     def test_declining_push_keeps_the_run_listed(self):
         need = self.start_run()
@@ -270,6 +276,28 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(need["need"], "blocked")
         self.assertIn("busy1", need["message"])
 
+    def test_another_runs_spec_files_block_a_new_start(self):
+        need = self.start_run()
+        first = need["run_id"]
+        need = self.step(request="second")
+        self.assertEqual(need["need"], "blocked", need)
+        self.assertIn(first, need["message"])
+        self.assertIn("uncommitted files", need["message"])
+
+    def test_answers_are_coerced_to_text(self):
+        path = self.tmp / "answers.json"
+        path.write_text('{"push": true, "checklist_focus": ["a", "b"], "feedback": 1, "title": null}', encoding="utf-8")
+        self.assertEqual(driver.load_answers(str(path)), {"push": "True", "checklist_focus": "a, b", "feedback": "1", "title": None})
+
+    def test_closed_stdin_ends_the_session_cleanly(self):
+        def closed(prompt=""):
+            raise EOFError
+        err = io.StringIO()
+        with mock.patch.object(builtins, "input", closed), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err), mock.patch.object(driver.Path, "cwd", lambda: self.root):
+            self.assertEqual(driver.main(["--tool", "claude", "start", "kelvin"]), 1)
+        self.assertIn("no more input", err.getvalue())
+
     def test_interactive_session_until_stop(self):
         replies = iter(["y", "", "", "", "s"])
         out = io.StringIO()
@@ -278,6 +306,19 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("Brief for brief-spec", out.getvalue())
         self.assertIn("stays paused at review-spec", out.getvalue())
+
+
+class OpenPrTests(unittest.TestCase):
+    def fake_run(self, stdout, code=0):
+        return lambda root, *args, check=False: subprocess.CompletedProcess(args, code, stdout, "")
+
+    def test_only_an_open_pull_request_is_reused(self):
+        with mock.patch.object(driver, "run", self.fake_run('{"url": "https://x/pr/1", "state": "OPEN"}')):
+            self.assertEqual(driver.open_pr_url(Path("."), "b"), "https://x/pr/1")
+        with mock.patch.object(driver, "run", self.fake_run('{"url": "https://x/pr/1", "state": "MERGED"}')):
+            self.assertEqual(driver.open_pr_url(Path("."), "b"), "")
+        with mock.patch.object(driver, "run", self.fake_run("", 1)):
+            self.assertEqual(driver.open_pr_url(Path("."), "b"), "")
 
 
 class UsageLimitTests(unittest.TestCase):
