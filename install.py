@@ -23,7 +23,7 @@ def render(template):
 
 
 def launcher_path():
-    result = subprocess.run(["uv", "tool", "dir", "--bin"], capture_output=True, text=True)
+    result = subprocess.run(["uv", "tool", "dir", "--bin"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode != 0 or not result.stdout.strip():
         return None
     return Path(result.stdout.strip()) / "orchestrate.ps1"
@@ -61,7 +61,7 @@ def selected_tools(names, on_path):
 def speckit_version():
     if not shutil.which("specify"):
         return None
-    result = subprocess.run(["specify", "version"], capture_output=True, text=True)
+    result = subprocess.run(["specify", "version"], capture_output=True, text=True, encoding="utf-8", errors="replace")
     match = re.search(r"\b(\d+\.\d+\.\d+)\b", result.stdout)
     return match.group(1) if match else "unknown"
 
@@ -89,7 +89,7 @@ def check_prerequisites():
     if not has_az and not has_gh:
         print("Neither the Azure CLI (az) nor the GitHub CLI (gh) is on PATH. Install az for Azure DevOps repositories and gh for GitHub repositories.")
     if has_az and "azure-devops" not in subprocess.run(
-        ["az", "extension", "list", "--query", "[].name", "-o", "tsv"], capture_output=True, text=True
+        ["az", "extension", "list", "--query", "[].name", "-o", "tsv"], capture_output=True, text=True, encoding="utf-8", errors="replace"
     ).stdout.split():
         print("The Azure CLI azure-devops extension is missing. Add it with:\n  az extension add --name azure-devops")
 

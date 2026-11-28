@@ -59,6 +59,7 @@ Change them there if you want something stricter or looser.
 ## Good to know
 
 - The workflow commits with `git add -A`, so everything that isn't ignored ends up in the commits. Make sure the target repo's `.gitignore` covers build output before the first run.
+- Spec Kit's own files (`.specify/`, including the constitution, and `.claude/skills/speckit-*/`) land in the spec commit unless the target repo ignores them. To keep them local, add `.specify/` and `.claude/skills/speckit-*/` to `.gitignore`; the runs then commit only `specs/<feature>/` and the code. This repository does that.
 - The verify commands run one line at a time in `pwsh -NoProfile -NonInteractive`. A command that isn't found or times out (15 minutes per command, about 28 minutes for all of them together) stops the run instead of starting fix attempts. Output is captured through a file, so build servers that stay running (MSBuild nodes, compiler servers) don't hold the step open; MSBuild node reuse is switched off for these commands.
 - Install the orchestrator outside the repository you run it on. It refuses to run from inside the target repo, because a phase could edit the running orchestrator.
 - The plan gate runs the verify commands once on the current code and warns when one already fails there, before any phase depends on it.

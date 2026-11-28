@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 FEATURE = "specs/001-kelvin"
@@ -23,7 +24,7 @@ PLAN = """# Plan
 ## Verification commands
 
 ```verify
-python3 -c "import pathlib,sys; sys.exit(0 if not pathlib.Path('broken').exists() else 1)"
+& "{python}" -c "import pathlib,sys; sys.exit(0 if not pathlib.Path('broken').exists() else 1)"
 ```
 """
 
@@ -76,7 +77,7 @@ def main():
         (feature / "checklists").mkdir(exist_ok=True)
         (feature / "checklists" / "security.md").write_text("- [ ] CHK001 Inputs validated\n", encoding="utf-8")
     elif step == "plan":
-        (feature / "plan.md").write_text(PLAN, encoding="utf-8")
+        (feature / "plan.md").write_text(PLAN.replace("{python}", sys.executable), encoding="utf-8")
     elif step == "tasks":
         (feature / "tasks.md").write_text(TASKS, encoding="utf-8")
     elif step == "analyze":

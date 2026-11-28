@@ -2,6 +2,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ def convert(steps):
                 "id": step["id"],
                 "type": "shell",
                 "env": {"FAKE_STEP": step["id"], "FAKE_ARGS": args},
-                "run": f'"{shutil.which("python3")}" "{FAKE}"',
+                "run": f'"{sys.executable}" "{FAKE}"',
             })
             continue
         step = dict(step)

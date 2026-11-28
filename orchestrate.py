@@ -75,6 +75,10 @@ def run(root, *args, check=False):
     return result
 
 
+def is_ignored(root, path):
+    return run(root, "git", "check-ignore", "-q", path).returncode == 0
+
+
 def ok(root, *args):
     return run(root, *args).returncode == 0
 
@@ -295,7 +299,10 @@ def prepare(root, actions):
         progress("Setting up Spec Kit")
         run(root, "specify", "init", "--here", "--force", "--non-interactive", "--ignore-agent-tools",
             "--integration", integration, "--script", "ps", check=True)
-        actions["notes"].append("The Spec Kit files are committed together with the spec.")
+        if is_ignored(root, ".specify/"):
+            actions["notes"].append("The Spec Kit files are ignored by git and stay local.")
+        else:
+            actions["notes"].append("The Spec Kit files are committed together with the spec.")
     if actions.get("integration_install"):
         run(root, "specify", "integration", "install", integration, check=True)
     if actions.get("upgrade"):
@@ -475,7 +482,7 @@ def gate_need(root, run_id, summary):
         if gate == "review-spec":
             need["split"] = h.has_proposed_split(read_text(directory / "spec.md"))
             need["also_committed"] = group_paths(outside_feature(root, directory))
-            if h.load_meta(root, run_id).get("constitution_written"):
+            if h.load_meta(root, run_id).get("constitution_written") and not is_ignored(root, ".specify/memory/constitution.md"):
                 need["constitution"] = ".specify/memory/constitution.md"
         if gate == "review-plan":
             need["verify"] = h.verify_commands(root, {"ORCH_RUN_ID": run_id})
@@ -870,7 +877,7 @@ def main(argv=None):
     parser.add_argument("command", nargs="?", default="status", choices=["start", "next", "resume", "status"])
     parser.add_argument("value", nargs="?", help="the feature request for start, or the run id for next/resume")
     args = parser.parse_args(argv)
-    if os.name == "nt":
+    if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     root = Path.cwd().resolve()
     run_id = None

@@ -153,7 +153,7 @@ class DriverTests(unittest.TestCase):
         run_id = need["run_id"]
         need = self.approve_until_finish(run_id, self.step(run_id, clarify_answers=""))
         need = self.step(run_id, push="no")
-        self.assertEqual(need["need"], "done")
+        self.assertEqual(need["need"], "done", need)
         runs = driver.status_need(self.root)["runs"]
         self.assertEqual([(run["run_id"], run["waiting_for"]) for run in runs], [(run_id, "push and pull request")])
         self.assertEqual(self.step(run_id)["need"], "finish")
@@ -166,7 +166,7 @@ class DriverTests(unittest.TestCase):
         run_id = need["run_id"]
         need = self.approve_until_finish(run_id, self.step(run_id, clarify_answers=""))
         self.assertEqual((need["need"], need["step"]), ("failure", "require-green"), need)
-        self.assertIn("python3", need["failed_command"])
+        self.assertIn("pathlib.Path('broken')", need["failed_command"])
         self.assertTrue(need["log_tail"])
         self.assertEqual((need["on_base"]["checked"], need["on_base"]["fails_on_base"]), (True, False), need)
         need = self.step(run_id, action="fix")
